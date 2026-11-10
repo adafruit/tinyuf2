@@ -111,6 +111,14 @@ jobs:
       boards: ${{ toJSON(fromJSON(needs.set-matrix.outputs.json)['ch32v4x7'].board) }}
       toolchain: 'riscv-gcc'
 
+  ch32x035:
+    needs: set-matrix
+    uses: ./.github/workflows/build_util.yml
+    with:
+      port: 'ch32x035'
+      boards: ${{ toJSON(fromJSON(needs.set-matrix.outputs.json)['ch32x035'].board) }}
+      toolchain: 'riscv-gcc'
+
   riscv:
     if: false
     needs: set-matrix
