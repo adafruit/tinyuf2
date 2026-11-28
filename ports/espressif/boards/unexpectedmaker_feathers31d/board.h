@@ -61,7 +61,7 @@
 //--------------------------------------------------------------------+
 
 #define USB_VID           0x303A
-#define USB_PID           0x0000 // TODO pending https://github.com/espressif/usb-pids/issues/500
+#define USB_PID           0x8432
 #define USB_MANUFACTURER  "Unexpected Maker"
 #define USB_PRODUCT       "FeatherS31D"
 

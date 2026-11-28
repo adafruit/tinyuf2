@@ -106,6 +106,7 @@
 | unexpectedmaker_feathers2 | Unexpected Maker FeatherS2 | 0x239A:0x00AB | https://circuitpython.org/board/unexpectedmaker_feathers2/ |
 | unexpectedmaker_feathers2_neo | Unexpected Maker FeatherS2 Neo | 0x303A:0x80B5 | https://circuitpython.org/board/unexpectedmaker_featherS2_neo/ |
 | unexpectedmaker_feathers3 | Unexpected Maker FeatherS3 | 0x303A:0x80D8 | https://circuitpython.org/board/unexpectedmaker_feathers3/ |
+| unexpectedmaker_feathers31d | Unexpected Maker FeatherS31D | 0x303A:0x8432 | https://circuitpython.org/board/unexpectedmaker_feathers31d/ |
 | unexpectedmaker_feathers3_neo | Unexpected Maker FeatherS3 Neo | 0x303A:0x81FD | https://circuitpython.org/board/unexpectedmaker_feathers3_neo/ |
 | unexpectedmaker_nanos3 | Unexpected Maker NanoS3 | 0x303A:0x817B | https://circuitpython.org/board/unexpectedmaker_nanos3/ |
 | unexpectedmaker_omgs3 | Unexpected Maker OMGS3 | 0x303A:0x8226 | https://circuitpython.org/board/unexpectedmaker_omgs3/ |
