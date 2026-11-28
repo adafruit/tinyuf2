@@ -1,0 +1,10 @@
+# Board Specific Config
+
+# Partition Table
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions-16MB-ota4MB.csv"
+
+# Serial flasher config
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+
+# Use the esptool flasher stub (IDF v6.1 disables it for bring-up targets like esp32s31)
+# CONFIG_ESPTOOLPY_NO_STUB is not set
