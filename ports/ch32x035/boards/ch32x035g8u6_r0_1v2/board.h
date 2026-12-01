@@ -39,9 +39,16 @@
 //--------------------------------------------------------------------+
 // Button
 //--------------------------------------------------------------------+
-// The EVT "Download" key is wired to PC17 which is USB D+: it only selects the
-// ROM ISP boot mode and cannot be used as a user button. Enter the bootloader
-// with a double tap of the RESET key instead (TINYUF2_DBL_TAP_DFU).
+// The EVT has no user key: the "Download" key is wired to PC17 which is USB
+// D+ and only selects the ROM ISP boot mode, and the board has no RESET key
+// either (the X035 reset input is a remappable pin function this board does
+// not wire), so double-tap cannot be used. Enter the bootloader by holding a
+// header GPIO to ground while powering on — this port uses PA0 by convention,
+// the same way the LED uses PB12.
+#define BUTTON_PORT        GPIOA
+#define BUTTON_PIN         GPIO_Pin_0
+#define BUTTON_STATE_ON    0 // grounded when pressed
+#define BUTTON_CLOCK_EN()  RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOA, ENABLE)
 
 //--------------------------------------------------------------------+
 // USB UF2

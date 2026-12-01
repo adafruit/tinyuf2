@@ -88,12 +88,26 @@ void board_init(void) {
 void board_init2(void) {
   // No backup registers on CH32X035: the double-tap flag lives in .noinit RAM,
   // which survives system resets but powers up as garbage. On a power-on reset
-  // the flag cannot be trusted, so drop it (double tap uses the RESET key and
-  // shows up as a pin reset with RAM retained).
+  // the flag cannot be trusted, so drop it.
   if ((RCC->RSTSCKR & RCC_PORRSTF) && !(RCC->RSTSCKR & RCC_SFTRSTF)) {
     _board_dfu_dbl_tap[0] = 0;
   }
   RCC->RSTSCKR |= RCC_RMVF; // consume the flags for the next boot
+
+  #ifdef BUTTON_PIN
+  // Boards without a hardware RESET key (no NRST): hold the user button while
+  // powering on to enter the bootloader — leave the DFU magic behind the way
+  // the second tap of a double tap would (check_dfu_mode runs after this).
+  BUTTON_CLOCK_EN();
+  GPIO_InitTypeDef button_init = {
+    .GPIO_Pin = BUTTON_PIN,
+    .GPIO_Mode = GPIO_Mode_IPU,
+  };
+  GPIO_Init(BUTTON_PORT, &button_init);
+  if (GPIO_ReadInputDataBit(BUTTON_PORT, BUTTON_PIN) == Bit_RESET) {
+    TINYUF2_DBL_TAP_REG = DBL_TAP_MAGIC;
+  }
+  #endif
 }
 
 void board_teardown(void) {
