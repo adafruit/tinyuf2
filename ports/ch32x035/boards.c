@@ -105,7 +105,11 @@ void board_init2(void) {
   };
   GPIO_Init(BUTTON_PORT, &button_init);
   if (GPIO_ReadInputDataBit(BUTTON_PORT, BUTTON_PIN) == Bit_RESET) {
-    TINYUF2_DBL_TAP_REG = DBL_TAP_MAGIC;
+    // A pending erase-app request also leads to DFU, with a wipe first; the
+    // button must not downgrade it to a plain DFU entry.
+    if (TINYUF2_DBL_TAP_REG != DBL_TAP_MAGIC_ERASE_APP) {
+      TINYUF2_DBL_TAP_REG = DBL_TAP_MAGIC;
+    }
   }
   #endif
 }
