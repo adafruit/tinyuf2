@@ -40,6 +40,7 @@
 | bpi_leaf_s3 | Banana Pi BPI-Leaf-S3 | 0x303A:0x80DE | https://banana-pi.org/ |
 | bpi_picow_s3 | BananaPi BPI-PicoW-S3 | 0x303A:0x812D | N/A |
 | circuitart_zero_s3 | CircuiArt ZeroS3 | 0x303A:0x80DC | https://github.com/CircuitART |
+| hwdesigns_crescent_city | HW Designs Crescent City | 0x303A:0x8437 | https://www.crowdsupply.com/hw-designs/crescent-city-dev-board |
 | cytron_maker_feather_aiot_s3 | Cytron Maker Feather AIoT S3 | 0x303A:0x80FA | http://www.cytron.io/p-maker-feather-aiot-s3 |
 | deneyap_kart_1a_v2 | T3 Foundation Deneyap Kart 1A v2 | 0x303A:0x8149 | https://magaza.deneyapkart.org/tr/product/detail/deneyap-kart-1a-v2-type-c |
 | deneyap_mini | T3 Foundation Deneyap Mini | 0x303A:0x8143 | https://magaza.deneyapkart.org/tr/product/detail/deneyap-mini |
