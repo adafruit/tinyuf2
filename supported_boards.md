@@ -40,7 +40,6 @@
 | bpi_leaf_s3 | Banana Pi BPI-Leaf-S3 | 0x303A:0x80DE | https://banana-pi.org/ |
 | bpi_picow_s3 | BananaPi BPI-PicoW-S3 | 0x303A:0x812D | N/A |
 | circuitart_zero_s3 | CircuiArt ZeroS3 | 0x303A:0x80DC | https://github.com/CircuitART |
-| hwdesigns_crescent_city | HW Designs Crescent City | 0x303A:0x8437 | https://www.crowdsupply.com/hw-designs/crescent-city-dev-board |
 | cytron_maker_feather_aiot_s3 | Cytron Maker Feather AIoT S3 | 0x303A:0x80FA | http://www.cytron.io/p-maker-feather-aiot-s3 |
 | deneyap_kart_1a_v2 | T3 Foundation Deneyap Kart 1A v2 | 0x303A:0x8149 | https://magaza.deneyapkart.org/tr/product/detail/deneyap-kart-1a-v2-type-c |
 | deneyap_mini | T3 Foundation Deneyap Mini | 0x303A:0x8143 | https://magaza.deneyapkart.org/tr/product/detail/deneyap-mini |
@@ -66,6 +65,7 @@
 | heltec_wireless_tracker | Heltec Wireless Tracker | 0x303A:0x81A1 | https://heltec.org/project/wireless-tracker |
 | hexky_s2 | FutureKeys HexKy-S2 | 0x303A:0x80DA | https://futurekeys.net/index.html |
 | hiibot_iots2 | HIIBOT HiiBot IoTs2 | 0x80E7:0x8111 | https://www.tindie.com/products/bradchan/hiibot-iots2/ |
+| hwdesigns_crescent_city | HW Designs Crescent City | 0x303A:0x8437 | https://www.crowdsupply.com/hw-designs/crescent-city-dev-board |
 | lilygo_tdeck | LILYGO T-Deck | 0x303A:0x81B7 | https://github.com/Xinyuan-LilyGO/T-Deck |
 | lilygo_tdisplay_s3 | LILYGO T-Display S3 | 0x303A:0x8140 | https://github.com/Xinyuan-LilyGO/T-Display-S3 |
 | lilygo_tdongle_s3 | LILYGO T-Dongle S3 | 0x303A:0x82C3 | https://github.com/Xinyuan-LilyGO/T-Dongle-S3 |
