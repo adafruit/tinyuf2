@@ -8,6 +8,12 @@
 | metro_ch32v407 | Adafruit Metro CH32V407 TinyUF2 | 0x239A:0x017D | https://www.adafruit.com |
 | metro_ch32v467 | Adafruit Metro CH32V467 TinyUF2 | 0x239A:0x017F | https://www.adafruit.com |
 
+## ch32x035
+
+| Board | Name | VID PID | URL |
+| --- | --- | --- | --- |
+| ch32x035g8u6_r0_1v2 | WCH CH32X035G8U6 EVT | 0x1A86:0xFE10 | https://www.wch.cn |
+
 ## espressif
 
 | Board | Name | VID PID | URL |
