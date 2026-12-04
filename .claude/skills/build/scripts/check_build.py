@@ -529,12 +529,11 @@ def hil_selection(paths, config):
   hil_backends = {p: ('idf' if backend == 'idf' else 'cmake') for p, backend in BACKENDS.items()
                   if (ports_dir(p) / 'CMakeLists.txt').is_file()}
   # a top-level ports/*.mk is read only by make, though classify() counts an unknown one as core
-  make_only = [p for p in paths for parts in [p.split('/')]
-               if len(parts) == 2 and parts[0] == 'ports' and build_file_kind(parts[1]) == 'make']
-  hil = select([p for p in paths if p not in make_only], hil_backends)
+  uncovered = {p: f'the HIL builds with cmake, which never reads {p}' for p in paths for parts in [p.split('/')]
+               if len(parts) == 2 and parts[0] == 'ports' and build_file_kind(parts[1]) == 'make'}
+  hil = select([p for p in paths if p not in uncovered], hil_backends)
   full = hil['full']
   boards = set()
-  uncovered = {p: f'the HIL builds with cmake, which never reads {p}' for p in make_only}
   if full:
     boards.update(roster)
     for p in sorted(set(hil_backends) - set(by_port)):
