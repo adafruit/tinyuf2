@@ -766,16 +766,22 @@ class HilRecord(unittest.TestCase):
 
   def idf_postbuild(self, root, chip):
     """(base, ota): the post-build script text ports/espressif/CMakeLists.txt writes, and appends for a 4MB board,
-    in build tree `root`, so check_build's hand-kept copy cannot drift from the port unseen."""
+    in build tree `root`, so check_build's hand-kept copy cannot drift from the port unseen. It reads only one
+    quoted argument per line with \\n, \\" or \\\\ escapes and ${VAR} references, and fails on anything else."""
     cml = (ROOT / 'ports/espressif/CMakeLists.txt').read_text()
     var = {'CMAKE_BINARY_DIR': str(root), 'IDF_TARGET': chip, 'CMAKE_CURRENT_LIST_DIR': str(ROOT / 'ports/espressif'),
            'ARTIFACT_PATH': str(root / '_bin')}   # build_idf's -DARTIFACT_PATH
+    self.assertEqual(sorted(re.findall(r'(?i:file)\s*\(\s*(\w+)[^)]*tinyuf2\.postbuild\.sh', cml)), ['APPEND', 'WRITE'],
+                     'idf_postbuild reads exactly one file(WRITE) and one file(APPEND) of tinyuf2.postbuild.sh')
 
     def block(mode):
       body = re.search(rf'file\({mode} \$\{{CMAKE_BINARY_DIR\}}/tinyuf2\.postbuild\.sh\n(.*?)\n\s*\)', cml, re.S)[1]
-      text = ''.join(re.sub(r'\\(.)', lambda m: '\n' if m[1] == 'n' else m[1], q)
-                     for q in re.findall(r'"((?:[^"\\]|\\.)*)"', body))
-      return re.sub(r'\$\{(\w+)\}', lambda m: var[m[1]], text)
+      text = ''
+      for line in body.split('\n'):
+        arg = re.fullmatch(r'\s*"((?:[^"\\$;\n]|\\[n"\\]|\$\{\w+\}|\$\()*)"\s*', line)   # $( is literal in CMake
+        self.assertTrue(arg, f'idf_postbuild cannot read this file({mode}) line: {line!r}')
+        text += re.sub(r'\\(.)|\$\{(\w+)\}', lambda m: '\n' if m[1] == 'n' else m[1] or var[m[2]], arg[1])
+      return text
     return block('WRITE'), block('APPEND')
 
   def test_the_roster_flasher_selects_the_probe_through_configure_defines(self):
@@ -882,6 +888,10 @@ class HilRecord(unittest.TestCase):
     (root / '_bin').mkdir()
     script.write_text(good + ota)
     self.ready(esp, root, self.idf_tree, fresh, [boot_size])
+    s2_good, s2_ota = self.idf_postbuild(root, 'esp32s2')
+    for text in (s2_good, s2_good + s2_ota):   # the roster chip on the base and the OTA lines
+      script.write_text(text)
+      self.ready({**esp, 'device': 'esp32s2'}, root, lambda r: self.idf_tree(r, chip='esp32s2'), fresh, [boot_size])
     cases = (('a CMake re-run', [f'cd {root} && {cmake} --regenerate-during-build -S/p -B{root}'], [boot_size], good),
              ('an app rebuild', [f'{root}/xtensa-esp32s3-elf-g++ -o tinyuf2.elf'] + fresh, [boot_size], good),
              ('a bootloader rebuild', fresh, ['xtensa-esp32s3-elf-gcc -c bootloader_start.c', boot_size], good),
@@ -927,7 +937,8 @@ class HilRecord(unittest.TestCase):
     for what, alias, target in (('an OTA image onto the image', 'combined-ota.bin', 'tinyuf2.bin'),
                                 ('an OTA partition table onto the partition table',
                                  'partition_table/partitions-table-ota.bin', 'partition-table.bin'),
-                                ('an OTA partition table copy onto the image', '_bin/partitions-table-ota.bin', '../tinyuf2.bin')):
+                                ('an OTA partition table copy onto the image', '_bin/partitions-table-ota.bin', '../tinyuf2.bin'),
+                                ('an OTA image copy onto the image', '_bin/combined-ota.bin', '../tinyuf2.bin')):
       (root / alias).symlink_to(target)
       with self.subTest(what), self.assertRaisesRegex(cb.Fail, 'would not run only its flasher'):
         self.ready(esp, root, self.idf_tree, [post.split(' && cd ')[0], 'FLASH'], [boot_size])
