@@ -2189,7 +2189,7 @@ class BatteryRun(Tmp):
   def test_copy_flushes_only_its_block_device_before_waiting_for_disconnect(self):
     bat, rig = self.battery()
     bat.usb_path = '1-2'
-    commands, flushed = [], []
+    commands, flushed, polled = [], [], []
 
     def spawn(cmd, *args, **kwargs):
       commands.append(cmd)
@@ -2203,14 +2203,23 @@ class BatteryRun(Tmp):
 
     def usb_device(*args):
       self.assertTrue(flushed, 'the copy waited for disconnect before its device flush completed')
+      polled.append(args)
       return None
 
     with mock.patch.object(ht, 'spawn', spawn), mock.patch.object(ht, 'usb_device', usb_device):
       self.assertEqual(bat.copy(self.tmp / 'app.uf2', 1), {'blocks': 1})
     self.assertEqual(commands[1], ['sync', '/dev/sdz'])
+    self.assertTrue(polled, 'the copy never waited for the DFU device to leave')
 
-  def test_copy_fails_when_its_device_flush_fails(self):
-    bat, rig = self.battery()
+  def test_copy_times_out_when_the_dfu_device_never_leaves_after_its_flush(self):
+    bat, _ = self.battery()
+    bat.usb_path = '1-2'
+    with mock.patch.object(ht, 'usb_device', lambda *a: '1-2'), \
+         self.assertRaisesRegex(ht.StepFail, 'the DFU device leaving not seen'):
+      bat.copy(self.tmp / 'app.uf2', 1)
+
+  def test_copy_fails_when_its_device_flush_fails_and_the_dfu_device_stays(self):
+    bat, _ = self.battery()
     bat.usb_path = '1-2'
 
     def spawn(cmd, *args, **kwargs):
@@ -2218,9 +2227,22 @@ class BatteryRun(Tmp):
         return 0, ''
       return 1, 'sync: Input/output error\n'
 
-    with mock.patch.object(ht, 'spawn', spawn), self.assertRaisesRegex(ht.StepFail, 'sync failed') as e:
+    with mock.patch.object(ht, 'spawn', spawn), mock.patch.object(ht, 'usb_device', lambda *a: '1-2'), \
+         self.assertRaisesRegex(ht.StepFail, 'sync failed') as e:
       bat.copy(self.tmp / 'app.uf2', 1)
     self.assertEqual(e.exception.evidence['tail'], ['sync: Input/output error'])
+
+  def test_copy_accepts_a_flush_failure_while_the_dfu_device_is_still_leaving(self):
+    bat, _ = self.battery()
+    bat.usb_path = '1-2'
+    listed = iter(['1-2', '1-2'])
+
+    def spawn(cmd, *args, **kwargs):
+      return (0, '') if cmd[0] == 'mcopy' else (1, 'sync: Input/output error\n')
+
+    with mock.patch.object(ht, 'spawn', spawn), mock.patch.object(ht, 'usb_device', lambda *a: next(listed, None)):
+      self.assertEqual(bat.copy(self.tmp / 'app.uf2', 1), {'blocks': 1})
+    self.assertIsNone(next(listed, None))
 
   def test_copy_accepts_a_flush_failure_after_the_dfu_device_disconnects(self):
     bat, rig = self.battery()
