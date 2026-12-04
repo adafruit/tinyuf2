@@ -764,6 +764,20 @@ class HilRecord(unittest.TestCase):
             f'-D WORKING_DIRECTORY={root} -P /opt/esp/idf/components/esptool_py/run_serial_tool.cmake')
     return lambda d, args: subprocess.CompletedProcess(args, 0, line + '\n', '')
 
+  def idf_postbuild(self, root, chip):
+    """(base, ota): the post-build script text ports/espressif/CMakeLists.txt writes, and appends for a 4MB board,
+    in build tree `root`, so check_build's hand-kept copy cannot drift from the port unseen."""
+    cml = (ROOT / 'ports/espressif/CMakeLists.txt').read_text()
+    var = {'CMAKE_BINARY_DIR': str(root), 'IDF_TARGET': chip, 'CMAKE_CURRENT_LIST_DIR': str(ROOT / 'ports/espressif'),
+           'ARTIFACT_PATH': str(root / '_bin')}   # build_idf's -DARTIFACT_PATH
+
+    def block(mode):
+      body = re.search(rf'file\({mode} \$\{{CMAKE_BINARY_DIR\}}/tinyuf2\.postbuild\.sh\n(.*?)\n\s*\)', cml, re.S)[1]
+      text = ''.join(re.sub(r'\\(.)', lambda m: '\n' if m[1] == 'n' else m[1], q)
+                     for q in re.findall(r'"((?:[^"\\]|\\.)*)"', body))
+      return re.sub(r'\$\{(\w+)\}', lambda m: var[m[1]], text)
+    return block('WRITE'), block('APPEND')
+
   def test_the_roster_flasher_selects_the_probe_through_configure_defines(self):
     self.assertEqual(cb.roster_flasher(self.config, 'metro_m7_1011'),
                      ({'name': 'jlink', 'uid': '000801012283', 'device': 'MIMXRT1011DAE5A'},
@@ -861,14 +875,7 @@ class HilRecord(unittest.TestCase):
     fresh = [f'cd {root}/bootloader && {cmake} --build .', size, uf2_size, f'cd {root}/bootloader && {cmake} -E echo_append', post,
              stamps, 'FLASH']
     script = root / 'tinyuf2.postbuild.sh'
-    good = ('#!/bin/bash\necho "Creating combined.bin"\n'
-            f"esptool --chip esp32s3 merge-bin --output combined.bin $(tr '\\n' ' ' < {root}/flash_args)\n")
-    ota = ('echo "Creating combined-ota.bin"\n'
-           f'gen_esp32part.py {ROOT}/ports/espressif/partitions-4MB.csv {root}/partition_table/partitions-table-ota.bin\n'
-           f"esptool --chip esp32s3 merge-bin --output combined-ota.bin $(tr '\\n' ' ' < {root}/flash_args | "
-           "sed 's/partition-table.bin/partitions-table-ota.bin/g')\n"
-           f'cp {root}/partition_table/partitions-table-ota.bin {root}/_bin/partitions-table-ota.bin\n'
-           f'cp combined-ota.bin {root}/_bin/combined-ota.bin\n')
+    good, ota = self.idf_postbuild(root, 'esp32s3')
     self.idf_tree(root)
     script.write_text(good)
     self.ready(esp, root, self.idf_tree, fresh, [boot_size])
@@ -882,6 +889,10 @@ class HilRecord(unittest.TestCase):
              ('a copy out of _bin', [f'{cmake} -E copy /tmp/o.bin {root}/_bin/../tinyuf2.bin', 'FLASH'], [], good),
              ('a redirect', [f'{cmake} -E echo x > {root}/tinyuf2.bin', 'FLASH'], [], good),
              ('a changed post-build script', fresh, [boot_size], good + f'cp /tmp/o.bin {root}/tinyuf2.bin\n'),
+             ('a changed OTA post-build script', fresh, [boot_size], good + ota + f'cp /tmp/o.bin {root}/tinyuf2.bin\n'),
+             ('an OTA section for another chip', fresh, [boot_size], good + ota.replace('esp32s3', 'esp32')),
+             ('an OTA section for another layout', fresh, [boot_size], good + ota.replace('-4MB.csv', '-8MB.csv')),
+             ('an OTA section alone', fresh, [boot_size], ota),
              ('a step after the bootloader build', [f'cd {root}/bootloader && {cmake} --build . && {cmake} -E echo_append', 'FLASH'],
               ['xtensa-esp32s3-elf-gcc -c bootloader_start.c'], good),
              ('a copy through a symlink', [f'{cmake} -E copy /tmp/o.bin {root}/_bin/alias/tinyuf2.bin', 'FLASH'], [], good),
@@ -909,19 +920,26 @@ class HilRecord(unittest.TestCase):
       self.ready(esp, root, self.idf_tree, [post.split(' && cd ')[0], 'FLASH'], [boot_size])
     (root / 'combined.bin').unlink()
     self.ready(esp, root, self.idf_tree, [post.split(' && cd ')[0], 'FLASH'], [boot_size])
-    script.write_text(good + ota)
-    (root / 'combined-ota.bin').symlink_to('tinyuf2.bin')
-    with self.subTest('an OTA image onto the image'), self.assertRaisesRegex(cb.Fail, 'would not run only its flasher'):
-      self.ready(esp, root, self.idf_tree, [post.split(' && cd ')[0], 'FLASH'], [boot_size])
-    (root / 'combined-ota.bin').unlink()
     (root / '_bin').unlink()
-    (root / '_bin').mkdir()
-    (root / '_bin/combined-ota.bin').mkdir()
-    (root / '_bin/combined-ota.bin/combined-ota.bin').symlink_to('../../tinyuf2.bin')
-    with self.subTest('an OTA copy through a directory'), self.assertRaisesRegex(cb.Fail, 'would not run only its flasher'):
-      self.ready(esp, root, self.idf_tree, [post.split(' && cd ')[0], 'FLASH'], [boot_size])
-    (root / '_bin/combined-ota.bin/combined-ota.bin').unlink()
-    (root / '_bin/combined-ota.bin').rmdir()
+    (root / '_bin').mkdir()   # a real _bin, so each OTA case below is refused by its own output only
+    script.write_text(good + ota)
+    (root / 'partition_table').mkdir(exist_ok=True)
+    for what, alias, target in (('an OTA image onto the image', 'combined-ota.bin', 'tinyuf2.bin'),
+                                ('an OTA partition table onto the partition table',
+                                 'partition_table/partitions-table-ota.bin', 'partition-table.bin'),
+                                ('an OTA partition table copy onto the image', '_bin/partitions-table-ota.bin', '../tinyuf2.bin')):
+      (root / alias).symlink_to(target)
+      with self.subTest(what), self.assertRaisesRegex(cb.Fail, 'would not run only its flasher'):
+        self.ready(esp, root, self.idf_tree, [post.split(' && cd ')[0], 'FLASH'], [boot_size])
+      (root / alias).unlink()
+    for name in ('combined-ota.bin', 'partitions-table-ota.bin'):
+      (root / '_bin' / name).mkdir()
+      (root / '_bin' / name / name).symlink_to('../../tinyuf2.bin')
+      with self.subTest(f'an OTA copy through a directory: {name}'), \
+           self.assertRaisesRegex(cb.Fail, 'would not run only its flasher'):
+        self.ready(esp, root, self.idf_tree, [post.split(' && cd ')[0], 'FLASH'], [boot_size])
+      (root / '_bin' / name / name).unlink()
+      (root / '_bin' / name).rmdir()
     self.ready(esp, root, self.idf_tree, [post.split(' && cd ')[0], 'FLASH'], [boot_size])
     script.write_text(good)
     (root / '_bin/image.bin').write_text('x')
