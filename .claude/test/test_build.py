@@ -100,11 +100,18 @@ class Selection(unittest.TestCase):
 
   def test_an_explicit_backend_map_controls_build_file_selection(self):
     backends = {'stm32h7': 'cmake'}
-    self.assertTrue(cb.read_by_backend('ports/stm32h7/family.cmake', 'stm32h7', backends))
-    self.assertFalse(cb.read_by_backend('ports/stm32h7/port.mk', 'stm32h7', backends))
+    self.assertTrue(cb.read_by_backend('ports/stm32h7/family.cmake', 'cmake'))
+    self.assertFalse(cb.read_by_backend('ports/stm32h7/port.mk', 'cmake'))
     selected = cb.select(['ports/stm32h7/family.cmake'], backends)
     self.assertEqual(sorted(selected['boards']), [('daisy_seed', 'cmake')])
     self.assertEqual(cb.select(['ports/stm32h7/port.mk'], backends)['records'][0]['effect'], 'gap')
+
+  def test_a_backend_map_leaves_unbuilt_and_unmapped_ports_uncovered(self):
+    for path, backends, rule in (('ports/ch32v20x/board_flash.c', {'ch32v20x': 'make'}, 'unbuilt-port'),
+                                 ('ports/stm32l4/boards/swan_r5/board.h', {'lpc55': 'cmake'}, 'unselected-port'),
+                                 ('lib/mcu/st/cmsis_device_h7/Include/stm32h7xx.h', {'lpc55': 'cmake'}, 'dep')):
+      r = cb.classify(path, backends)
+      self.assertEqual((r['rule'], r['effect'], r['boards']), (rule, 'gap', {}), path)
 
   def test_shared_make_file_selects_make_ports_and_the_codeql_build(self):
     make_reps = [(b, 'make') for p, be in cb.BACKENDS.items() if be == 'make' for b in cb.REPRESENTATIVES[p]]
@@ -353,7 +360,7 @@ class HilSelection(unittest.TestCase):
     self.config = str(self.roster.relative_to(ROOT))
 
   def hil(self, *paths):
-    return cb.hil_selection(cb.select(list(paths)), self.config)
+    return cb.hil_selection(list(paths), self.config)
 
   def test_a_port_change_selects_its_roster_board(self):
     self.assertEqual(self.hil('ports/lpc55/boards.c')['boards'], ['lpcxpresso55s69'])
@@ -434,6 +441,41 @@ class HilSelection(unittest.TestCase):
                       'ports/mimxrt10xx/boards/imxrt1064_evk/board.cmake':
                         f'no {self.config} board builds ports/mimxrt10xx/boards/imxrt1064_evk/board.cmake'})
 
+  def test_the_hil_builds_cis_make_ports_with_cmake(self):
+    for port in ('stm32h7', 'stm32l4', 'kinetis_k32l2'):
+      board = cb.REPRESENTATIVES[port][0]
+      self.roster.write_text(json.dumps({'boards': [{'name': board}]}))
+      h = self.hil(f'ports/{port}/family.cmake', f'ports/{port}/boards/{board}/board.cmake')
+      self.assertEqual((h['boards'], h['uncovered']), ([board], []), port)
+      h = self.hil(f'ports/{port}/Makefile')
+      self.assertEqual((h['boards'], h['uncovered']), ([], [{'target': f'ports/{port}/Makefile', 'reason':
+                       f'the HIL builds with cmake, which never reads ports/{port}/Makefile'}]), port)
+    app = 'ports/stm32h7/apps/erase_firmware/CMakeLists.txt'
+    self.assertEqual(self.hil(app)['uncovered'], [{'target': app, 'reason':
+                     f'the battery runs the bootloader and dfu_runtime on esptool boards, never {app}'}])
+
+  def test_a_ci_port_without_a_cmake_build_is_uncovered(self):
+    no_cmake = Path(self.config).parent / 'stm32l4'
+    ports_dir = cb.ports_dir
+    with mock.patch.object(cb, 'ports_dir', lambda p: ROOT / no_cmake if p == 'stm32l4' else ports_dir(p)):
+      h = self.hil('ports/stm32l4/boards/swan_r5/board.h')
+    self.assertEqual((h['boards'], h['uncovered']), ([], [{'target': 'ports/stm32l4/boards/swan_r5/board.h',
+                                                          'reason': 'no selected backend builds ports/stm32l4'}]))
+
+  def test_an_unknown_top_level_make_file_is_uncovered_not_core(self):
+    h = self.hil('ports/foo.mk')
+    self.assertEqual((h['full'], h['boards'], h['uncovered']), (False, [], [
+      {'target': 'ports/foo.mk', 'reason': 'the HIL builds with cmake, which never reads ports/foo.mk'}]))
+
+  def test_another_backends_file_names_the_hil_backend(self):
+    self.assertEqual(self.hil('ports/espressif/Makefile')['uncovered'], [{'target': 'ports/espressif/Makefile',
+                     'reason': 'the HIL builds with idf, which never reads ports/espressif/Makefile'}])
+
+  def test_each_cmake_file_of_a_port_without_a_roster_board_is_uncovered(self):
+    paths = ['ports/stm32f4/CMakeLists.txt', 'ports/stm32f4/family.cmake']
+    h = self.hil(*paths)
+    self.assertEqual((h['boards'], [u['target'] for u in h['uncovered']]), ([], paths))
+
   def test_shared_make_files_and_port_apps_are_outside_the_hil_build(self):
     self.roster.write_text(json.dumps({'boards': [{'name': 'imxrt1060_evk'}]}))
     h = self.hil('ports/make.mk', 'ports/mimxrt10xx/apps/factory_test/CMakeLists.txt')
@@ -441,6 +483,8 @@ class HilSelection(unittest.TestCase):
     self.assertEqual([u['target'] for u in h['uncovered']],
                      ['ports/make.mk', 'ports/mimxrt10xx/apps/factory_test/CMakeLists.txt'])
     self.assertEqual(self.hil('ports/family_support.cmake')['boards'], ['imxrt1060_evk'])
+    h = self.hil(cb.CODEQL)
+    self.assertEqual((h['boards'], [u['target'] for u in h['uncovered']]), ([], [cb.CODEQL]))
 
   def test_an_app_source_is_uncovered_since_the_battery_runs_no_app(self):
     self.roster.write_text(json.dumps({'boards': [{'name': 'imxrt1060_evk'}]}))

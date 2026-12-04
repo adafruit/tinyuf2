@@ -171,10 +171,9 @@ def build_file_kind(name):
   return None
 
 
-def read_by_backend(path, port, backends):
-  """Whether the selected backend for the port reads this build file: a make port never reads CMake
+def read_by_backend(path, backend):
+  """Whether the port's backend reads this build file: a make port never reads CMake
   files, a cmake or idf port never reads Makefiles. Sources and headers are read by both."""
-  backend = backends[port]
   kind = build_file_kind(path.rsplit('/', 1)[-1])
   return kind is None or (kind == 'make') == (backend == 'make')
 
@@ -204,7 +203,7 @@ def cmake_apps(port, board):
   return [name for name, _, boards in cmake_app_calls(port) if boards is None or board in boards]
 
 
-def port_app_selection(port, path, backends):
+def port_app_selection(port, path, backends=BACKENDS):
   """Boards that compile a change under ports/<port>/apps/: the app's own enabled boards, or for
   a file shared by the port's apps (app.mk) those of every app that includes it; and CI's scope."""
   parts = path.split('/')
@@ -336,11 +335,11 @@ def classify(path, backends=BACKENDS):
                {(codeql_board, 'make'): 'codeql build'})
   if path.startswith(f'ports/{GHOSTFAT}/') or path == '.github/workflows/build_ghostfat.yml':
     return out('ghostfat', 'select', 'ghostfat self-test input', ghostfat=True)
-  if len(parts) >= 2 and parts[0] == 'ports' and parts[1] in UNBUILT and parts[1] not in backends:
+  if len(parts) >= 2 and parts[0] == 'ports' and parts[1] in UNBUILT:
     return out('unbuilt-port', 'gap', f'ports/{parts[1]}: {UNBUILT[parts[1]][1]}')
   if len(parts) >= 3 and parts[0] == 'ports' and parts[1] in backends:
     port = parts[1]
-    if not read_by_backend(path, port, backends):
+    if not read_by_backend(path, backends[port]):
       if port == codeql_port and parts[2] != 'apps' and (parts[2] != 'boards' or parts[3:4] == [codeql_board]):
         return out('codeql', 'select', f'CodeQL builds {codeql_board} with make on every pull request',
                    {(codeql_board, 'make'): f'reads {path}'})
@@ -351,21 +350,21 @@ def classify(path, backends=BACKENDS):
     if parts[2] == 'apps':
       boards, reason, ci = port_app_selection(port, path, backends)
       return out('port-app', 'select' if boards else 'gap', reason, boards, ci=ci)
-    return out('port', 'select', f'{port} port file', rep_selection([port], f'{port} representative', backends), ghostfat,
-               ci=whole_ports([port]))
+    return out('port', 'select', f'{port} port file', rep_selection([port], f'{port} representative', backends),
+               ghostfat, ci=whole_ports([port]))
+  if len(parts) >= 3 and parts[0] == 'ports' and parts[1] in BACKENDS:
+    return out('unselected-port', 'gap', f'no selected backend builds ports/{parts[1]}')
   if len(parts) >= 2 and parts[0] == 'ports' and len(parts) >= 3 and (ROOT / 'ports' / parts[1]).is_dir():
     raise Fail(f'ports/{parts[1]} has no backend in check_build.py: add it to BACKENDS or UNBUILT')
   if parts[0] == 'apps' and len(parts) >= 2:
     users = ports_using_app(parts[1], backends)
     if not users:
-      return out('app', 'gap', f'no CI-built port builds apps/{parts[1]}')
+      return out('app', 'gap', f'no selected backend builds apps/{parts[1]}')
     return out('app', 'select', f'apps/{parts[1]} is built by {", ".join(users)}',
                rep_selection(users, f'builds apps/{parts[1]}', backends), ci=whole_ports(users))
   if path.startswith(('lib/mcu/', 'lib/sct_neopixel')):
     families = deps_families(path)
     if families is not None:
-      if not families:
-        return out('dep', 'gap', f'{path}: no CI-built port uses this dependency')
       families = [p for p in families if p in backends]
       if not families:
         return out('dep', 'gap', f'{path}: no selected backend uses this dependency')
@@ -511,8 +510,8 @@ def path_view(records, effect=None, keys=('path', 'rule', 'effect', 'reason')):
 HIL_APP = 'dfu_runtime'   # the app hil_test.py's esptool battery copies through TinyUF2
 
 
-def hil_selection(sel, config):
-  """Roster boards the selection puts under the HIL battery. A board's own change reaches that board,
+def hil_selection(paths, config):
+  """Roster boards the changed paths put under the HIL battery. A board's own change reaches that board,
   an app change none, any other change every roster board of the ports it selects, a core or HIL-control
   change the whole roster; what no roster board on this host can run is uncovered, whatever else was
   selected."""
@@ -529,9 +528,13 @@ def hil_selection(sel, config):
   # Espressif on IDF. Reuse the build selector so its board, port and build-file rules cannot drift here.
   hil_backends = {p: ('idf' if backend == 'idf' else 'cmake') for p, backend in BACKENDS.items()
                   if (ports_dir(p) / 'CMakeLists.txt').is_file()}
-  hil = select([r['path'] for r in sel['records']], hil_backends)
+  # a top-level ports/*.mk is read only by make, though classify() counts an unknown one as core
+  make_only = [p for p in paths for parts in [p.split('/')]
+               if len(parts) == 2 and parts[0] == 'ports' and build_file_kind(parts[1]) == 'make']
+  hil = select([p for p in paths if p not in make_only], hil_backends)
   full = hil['full']
-  boards, uncovered = set(), {}
+  boards = set()
+  uncovered = {p: f'the HIL builds with cmake, which never reads {p}' for p in make_only}
   if full:
     boards.update(roster)
     for p in sorted(set(hil_backends) - set(by_port)):
@@ -540,10 +543,10 @@ def hil_selection(sel, config):
     parts = r['path'].split('/')
     if r['hil']:
       boards.update(roster)
-    elif r['rule'] in ('codeql', 'make-shared'):
+    elif r['rule'] == 'codeql':
       uncovered[r['path']] = f'the HIL builds with cmake, which never reads {r["path"]}'
     elif r['effect'] == 'gap':   # firmware no build covers is no HIL board's either
-      uncovered[r['path']] = (f'the HIL builds with cmake, which never reads {r["path"]}'
+      uncovered[r['path']] = (f'the HIL builds with {hil_backends[parts[1]]}, which never reads {r["path"]}'
                               if r['rule'] == 'other-backend' else r['reason'])
     elif r['rule'] in ('app', 'port-app'):
       app = parts[1] if r['rule'] == 'app' else parts[3] if len(parts) > 3 else None
@@ -566,6 +569,8 @@ def hil_selection(sel, config):
         uncovered[r['path']] = f'no {config} board builds {r["path"]}'
       else:
         uncovered[b] = f'{r["path"]}: {b} is not in {config}'
+    elif r['rule'] == 'port' and build_file_kind(parts[-1]) == 'cmake' and parts[1] not in by_port:
+      uncovered[r['path']] = f'no {config} board builds {r["path"]}'
     else:
       for p in sorted({port_of(b) for b, _ in r['boards']}):
         if p in by_port:
@@ -595,7 +600,7 @@ def manifest(sel, info, hil_config=None):
     },
   }
   if hil_config:
-    out['hil'] = hil_selection(sel, hil_config)
+    out['hil'] = hil_selection([r['path'] for r in sel['records']], hil_config)
   return out
 
 
