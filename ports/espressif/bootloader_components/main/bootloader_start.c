@@ -47,7 +47,12 @@
   #define UF2_DETECTION_DELAY_MS     500
 #endif
 
+// Must match RGB_DOUBLE_TAP in src/main.c (UF2 app)
+#ifndef NEOPIXEL_INVERT_RG
 uint8_t const RGB_DOUBLE_TAP[] = { 0x80, 0x00, 0xff }; // Purple
+#else
+uint8_t const RGB_DOUBLE_TAP[] = { 0x00, 0x80, 0xff }; // Purple
+#endif
 uint8_t const RGB_OFF[]        = { 0x00, 0x00, 0x00 };
 
 //--------------------------------------------------------------------+
