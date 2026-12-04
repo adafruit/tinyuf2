@@ -2232,6 +2232,22 @@ class BatteryRun(Tmp):
       bat.copy(self.tmp / 'app.uf2', 1)
     self.assertEqual(e.exception.evidence['tail'], ['sync: Input/output error'])
 
+  def test_copy_keeps_a_duplicate_dfu_device_error_after_a_failed_flush(self):
+    bat, _ = self.battery()
+    bat.usb_path = '1-2'
+    duplicate = ht.StepFail('2 USB devices with 239a:0057 serial X: [\'1-2\', \'1-3\']')
+
+    def spawn(cmd, *args, **kwargs):
+      return (0, '') if cmd[0] == 'mcopy' else (1, 'sync: Input/output error\n')
+
+    def usb_device(*args):
+      raise duplicate
+
+    with mock.patch.object(ht, 'spawn', spawn), mock.patch.object(ht, 'usb_device', usb_device), \
+         self.assertRaises(ht.StepFail) as e:
+      bat.copy(self.tmp / 'app.uf2', 1)
+    self.assertIs(e.exception, duplicate)
+
   def test_copy_accepts_a_flush_failure_while_the_dfu_device_is_still_leaving(self):
     bat, _ = self.battery()
     bat.usb_path = '1-2'

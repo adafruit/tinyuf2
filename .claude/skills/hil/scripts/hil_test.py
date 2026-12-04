@@ -1714,12 +1714,9 @@ class Battery:
       raise StepFail('mcopy failed', {'tail': out.strip().splitlines()[-5:]})
     code, out = spawn(['sync', dev], self.log, 60)
     f = self.f
-    try:
-      wait_for(lambda: usb_device(f['vid'], f['pid'], self.b['uid']) is None, USB_TIMEOUT, 'the DFU device leaving')
-    except StepFail:
-      if code:
-        raise StepFail('sync failed', {'tail': out.strip().splitlines()[-5:]})
-      raise
+    sync_failed = (lambda _: StepFail('sync failed', {'tail': out.strip().splitlines()[-5:]})) if code else None
+    wait_for(lambda: usb_device(f['vid'], f['pid'], self.b['uid']) is None, USB_TIMEOUT, 'the DFU device leaving',
+             sync_failed)
     return {'blocks': blocks, **({'nonce': nonce.hex()} if nonce else {})}
 
   def run(self, files, version):
