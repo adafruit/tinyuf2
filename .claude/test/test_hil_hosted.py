@@ -22,7 +22,7 @@ from test_hil_ci import workflow_job  # noqa: E402
 ht, cb = hh.ht, hh.cb
 REAL_RELEASE = cb.ci_arm_gcc_release   # setUp stubs it
 BOARD, OTHER = 'espressif_esp32s3_devkitm_1', 'espressif_esp32s3_devkitc_1'
-BRIDGE = '3ea619acd1cdeb11a0a0b806e93fd3f1'
+BRIDGE = '0123456789abcdef0123456789abcdef'   # a made-up CP2102N serial, no registered probe's
 NOW = {'head': 'h' * 40, 'submodules': {'lib/tinyusb': 't' * 40}, 'deps': {}, 'dirty': False}
 IDF = {'mode': 'docker', 'ciVersion': 'v6.1', 'image': 'espressif/idf:v6.1'}
 ARM_GCC = 'arm-none-eabi-gcc (Arm GNU Toolchain 14.2.Rel1 (Build arm-14.52)) 14.2.1 20241119'   # 14.2.rel1's, measured
@@ -40,8 +40,9 @@ with contextlib.suppress(ht.Refused):   # before setUp moves cb.ROOT
 AGENTRC = ht.agentrc.helper().portable(ht.agentrc.identity())   # what check_build's record binds
 
 
-def entry(name, **tinyuf2):   # its flasher is the registry's, bridge BRIDGE
-  return {'name': name, 'uid': '84F703C084E4', 'probe': '3ea619acd1cdeb11a0a0b806e93fd3f1', 'tinyuf2': dict(tinyuf2, device='esp32s3')}
+def entry(name, **tinyuf2):   # an esptool board on bridge BRIDGE
+  return {'name': name, 'uid': '84F703C084E4', 'flasher': {'name': 'esptool', 'uid': BRIDGE},
+          'tinyuf2': dict(tinyuf2, device='esp32s3')}
 
 
 class Hosted(unittest.TestCase):

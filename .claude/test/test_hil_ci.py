@@ -719,7 +719,7 @@ class Stubbed(unittest.TestCase):
                      text).group(1)
     entries = json.loads((ROOT / 'test' / 'hil' / 'ci.json').read_text())['boards']
     esp = next(b for b in entries if (ROOT / 'ports' / 'espressif' / 'boards' / b['name']).is_dir())
-    del esp['tinyuf2']['reentry']
+    esp['tinyuf2'].pop('reentry', None)   # pending, whether or not the roster has commissioned it
     work = self.tmp / 'work'   # the step writes hil-selection.json into its cwd, and hil_ci reads the roster under ROOT
     scripts = work / '.claude' / 'skills' / 'hil-contract' / 'scripts'
     shutil.copytree(ROOT / '.claude' / 'skills' / 'hil-contract' / 'scripts', scripts)

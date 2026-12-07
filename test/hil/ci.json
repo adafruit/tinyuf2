@@ -19,16 +19,10 @@
       "tinyuf2": {"reentry": "retained-register"}
     },
     {
-      "name": "espressif_esp32s3_devkitm_1",
-      "uid": "84F703C084E4",
-      "probe": "3ea619acd1cdeb11a0a0b806e93fd3f1",
-      "tinyuf2": {"device": "esp32s3", "reentry": "dfu-detach"}
-    },
-    {
-      "name": "espressif_p4_function_ev",
-      "uid": "6055F9F98715",
-      "probe": "4ea4f48f6bc3ee11bbb9d00f9e1b1c54",
-      "tinyuf2": {"device": "esp32p4", "reentry": "dfu-detach"}
+      "name": "espressif_esp32s31_func_core",
+      "uid": "30EDA0F40A94",
+      "probe": "30:ED:A0:F4:0A:94",
+      "tinyuf2": {"device": "esp32s31"}
     },
     {
       "name": "stm32h743nucleo",
