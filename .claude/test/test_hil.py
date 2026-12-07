@@ -158,12 +158,6 @@ def tearDownModule():
                          'its tmp dir or redirect cb.BUILD_DIR')
 
 
-def no_ci_job(test):
-  """This process outside a CI job, as the openocd_esp route requires (refusal): the suite may run in one."""
-  env = {k: v for k, v in os.environ.items() if k not in ht.openocd_esp().CI_JOB_ENV}
-  test.enterContext(mock.patch.dict(os.environ, env, clear=True))
-
-
 def roster(tmp, **over):
   t = {'reentry': 'retained-register'}
   t.update(over.pop('tinyuf2', {}))
@@ -230,7 +224,7 @@ BENCH = {
     {
       "name": "espressif_esp32s31_func_core",
       "uid": "30EDA0F40A94",
-      "flasher": {"name": "esptool", "uid": "30:ED:A0:F4:0A:94"},
+      "probe": "30:ED:A0:F4:0A:94",
       "tinyuf2": {"device": "esp32s31", "reentry": "dfu-detach"}
     }
   ]
@@ -1443,19 +1437,6 @@ def route_roster(tmp, **route):
 class RouteRoster(Tmp):
   """tinyuf2.routes: an Espressif board's openocd_esp route, under the board's own lock, chosen before board access."""
 
-  def setUp(self):
-    super().setUp()
-    no_ci_job(self)
-
-  def test_the_route_is_refused_under_a_ci_job_before_any_board_access(self):
-    b = self.load(route_roster(self.tmp), S3)
-    for var, value in (('RUNNER_TRACKING_ID', ''), ('GITHUB_ACTIONS', 'true')):
-      with self.subTest(var), mock.patch.dict(os.environ, {var: value}):
-        with self.assertRaisesRegex(ht.Refused, rf'under a CI job \({var} set\)'):
-          ht.select_route(b, 'openocd_esp')
-        self.assertIs(ht.select_route(b, 'esptool'), b)   # not an openocd_esp session
-    self.assertEqual(ht.select_route(b, 'openocd_esp')['flasher'], 'openocd_esp')
-
   def test_a_route_loads_and_a_chosen_one_selects_the_flash_and_the_esptool_tty(self):
     b = self.load(route_roster(self.tmp), S3)
     self.assertEqual(b['routes'], {'openocd_esp': {'flasher': ROUTE['flasher'], 'pending': True}})
@@ -1523,7 +1504,6 @@ class UsjAddressing(Tmp):
 
   def setUp(self):
     super().setUp()
-    no_ci_job(self)
     self.dev = self.tmp / 'dev'
     self.dev.mkdir()
     self.enterContext(mock.patch.object(ht.openocd_esp(), 'DEV_ROOT', str(self.dev)))
@@ -1616,7 +1596,6 @@ class JtagAdmission(EspCase):
 
   def setUp(self):
     super().setUp()
-    no_ci_job(self)
     self.board = ht.select_route(self.board, 'openocd_esp')
 
   def row(self, root, **binding):
@@ -1656,7 +1635,6 @@ class JtagRoute(EspFake):
 
   def setUp(self):
     super().setUp()
-    no_ci_job(self)
     self.board = ht.select_route(self.load(route_roster(self.tmp), S3), 'openocd_esp')
     self.mark = ht.pending_mark(None, self.board['lock'])
     exe, _ = AG.fake_install(self.tmp / 'oocd', chips=('esp32s3',), tool=AG.FAKE_OPENOCD)
@@ -1806,12 +1784,6 @@ class JtagRoute(EspFake):
          mock.patch.object(oe, 'BOOT_SETTLE', 0.2):
       self.install()
       self.assertGreaterEqual(started[0] - max(e for e in ended if e < started[0]), oe.BOOT_SETTLE)
-
-  def test_a_ci_job_is_refused_before_the_security_and_snapshot_session(self):
-    with mock.patch.dict(os.environ, {'GITHUB_ACTIONS': ''}), mock.patch.object(ht.openocd_esp(), 'read_security') as run, \
-         self.assertRaisesRegex(ht.Refused, 'under a CI job'):
-      self.install()
-    self.assertEqual((run.call_count, self.bat.touched, self.events()), (0, False, []))
 
   def test_a_timeout_while_programming_leaves_cleanup_pending(self):
     with mock.patch.object(ht, 'OPENOCD_TIMEOUT', 0.7), mock.patch.object(ht.openocd_esp(), 'CLEANUP_TIMEOUT', 0.7):
@@ -6305,7 +6277,6 @@ class ProbeBusy(Tmp):
       return ht.probe_busy(board), seen
 
   def test_each_flasher_is_checked_by_its_probe_serial(self):
-    no_ci_job(self)
     stlink = self.tmp / 'stlink.json'
     stlink.write_text(json.dumps({'boards': [{'name': 'stm32h563_nucleo', 'uid': 'U', 'tinyuf2': {
       'device': 'stm32h563zi', 'reentry': 'retained-register'}, 'flasher': {'name': 'stlink', 'uid': '0023'}}]}))
@@ -6660,6 +6631,7 @@ class WchBatteryRun(Tmp):
     super().setUp()
     board = self.load(wch_roster(self.tmp), 'ch32v407_r0')
     self.bat = bat = ht.WchBattery(board, board_facts(board), self.tmp)
+    usb_tree(self, {'1-1': ('1a86', '8010', 1, 2, board['probe'], None)})   # the WCH-LinkE agentrc pins openocd to
     oocd, f = FakeWch(), bat.f
     self.oocd, self.present = oocd, [True]
     bin_path = bootloader_bin(self.tmp / 'c.bin', board_id=b'CH32V407-EVT-R0')

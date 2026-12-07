@@ -1400,7 +1400,7 @@ class HilRecord(FakeTools, unittest.TestCase):
                                                         cfgs='-f interface/cmsis-dap.cfg -f target/wch-riscv.cfg'))
 
   def test_an_esptool_flasher_may_name_the_chips_usj_by_its_mac_form_serial(self):
-    usj = '30:ED:A0:F4:0A:94'
+    usj = '30:ED:A0:00:00:01'   # no registered probe's
     self.roster.write_text(json.dumps({'boards': [{'name': 'espressif_esp32s31_func_core', 'uid': '30EDA0F40A94',
                                                    'flasher': {'name': 'esptool', 'uid': usj},
                                                    'tinyuf2': {'device': 'esp32s31'}}]}))
