@@ -1629,6 +1629,11 @@ class JtagAdmission(EspCase):
       self.verify(self.record(row))
 
 
+def receipts(entries):
+  """The receipts a pending record lists, in order: its other fields are agentrc's diagnostics."""
+  return [e['receipt'] for e in entries]
+
+
 class JtagRoute(EspFake):
   """The JTAG route's install over agentrc's flash_openocd_esp and its openocd-esp32 stand-in, the esptool sessions
   over the fake session helper, both on one flash image and one event log: plumbing only, never a live session."""
@@ -1755,7 +1760,7 @@ class JtagRoute(EspFake):
       with self.assertRaisesRegex(ht.CleanupPending, 'no session may overlap it'):
         later()
     self.assertEqual(self.mark.read(), [])   # no legacy mark: the provider lists it under the USJ's serial
-    self.assertEqual(ht.openocd_esp().pending(USJ).read(), [{'receipt': s['receipt']} for s in left])
+    self.assertEqual(receipts(ht.openocd_esp().pending(USJ).read()), [s['receipt'] for s in left])
     os.kill(pid, signal.SIGKILL)   # stands for the server exiting, reaped as a runner's exit leaves it
     with contextlib.suppress(ChildProcessError):   # a zombie is still `running` to the provider
       os.waitpid(pid, 0)
@@ -1875,7 +1880,7 @@ class JtagRoute(EspFake):
       self.assertEqual(cm.exception.evidence['operation']['cleanup'], 'pending')
       left = ht.outstanding_sessions(self.board)   # held unlisted by the provider, and listed ahead of its start
       self.assertEqual([e['evidence'] for e in left], ['retained'])
-      self.assertEqual(oe.pending(USJ).read(), [{'receipt': left[0]['receipt']}])
+      self.assertEqual(receipts(oe.pending(USJ).read()), [left[0]['receipt']])
       self.assertEqual([k['survivors'] for k in self.bat.kept], [left])
       with self.assertRaises(BlockingIOError), ht.cb.build_lock(root, wait=False):
         pass
@@ -1883,7 +1888,7 @@ class JtagRoute(EspFake):
         self.bat.tool.run(ht.preserved_ops(self.board['regions']['preserved']), 'hard-reset')
     with self.assertRaisesRegex(ht.CleanupPending, 'not proven ended'):   # listed by the next access
       ht.refuse_pending(self.board)
-    self.assertEqual(oe.pending(USJ).read(), [{'receipt': left[0]['receipt']}])
+    self.assertEqual(receipts(oe.pending(USJ).read()), [left[0]['receipt']])
 
   def test_the_operations_own_write_ahead_entries_never_refuse_it_or_what_follows(self):
     oe, seen = ht.openocd_esp(), {}
@@ -1901,7 +1906,7 @@ class JtagRoute(EspFake):
       ev = self.install()
     self.assertEqual([oe.receipt_kind(e['receipt']) for e in seen['read']], ['trackedDir'])
     path, listed = seen['session']
-    self.assertEqual(listed, [{'receipt': path}])   # the read's entry, ended, already cleared
+    self.assertEqual(receipts(listed), [path])   # the read's entry, ended, already cleared
     self.assertEqual(ev['operation']['cleanup'], 'done')
     self.assertEqual(len([e for e in self.events() if 'ops' in e]), 2)   # the preservation check followed it
     self.assertEqual((ht.outstanding_sessions(self.board), Path(oe.pending(USJ)).exists(), ht.RUN_LEFT), ([], False, {}))
@@ -1926,7 +1931,7 @@ class JtagRoute(EspFake):
       gate.touch()
     (left,) = ht.outstanding_sessions(self.board)
     self.assertEqual((left['evidence'], ht.session_state(left)), ('retained', 'running'))
-    self.assertEqual(oe.pending(USJ).read(), [{'receipt': left['receipt']}])   # listed ahead of its spawn
+    self.assertEqual(receipts(oe.pending(USJ).read()), [left['receipt']])   # listed ahead of its spawn
     reads = len([e for e in self.events() if 'ops' in e])
     with self.assertRaisesRegex(ht.CleanupPending, 'not proven ended'):
       self.install()
@@ -2012,7 +2017,7 @@ class JtagRoute(EspFake):
       self.install()
     self.assertEqual(cm.exception.operation.cleanup, 'pending')   # the interrupt carries the listed Operation
     left = ht.outstanding_sessions(self.board)
-    self.assertEqual(oe.pending(USJ).read(), [{'receipt': left[0]['receipt']}])
+    self.assertEqual(receipts(oe.pending(USJ).read()), [left[0]['receipt']])
     self.assertEqual(([e['evidence'] for e in left], [k['survivors'] for k in self.bat.kept]), (['retained'], [left]))
     self.assertEqual(ht.RUN_LEFT[USJ], ['cleanup pending: ' + left[0]['cmd']])   # kept for the run: no later access
 
