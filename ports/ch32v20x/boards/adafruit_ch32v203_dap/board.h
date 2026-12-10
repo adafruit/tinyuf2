@@ -12,6 +12,11 @@
 #define TINYUF2_LED 1
 #define BOARD_FLASH_SECTOR_ERASE 1
 
+#define NEOPIXEL_PORT GPIOB
+#define NEOPIXEL_PIN GPIO_Pin_1
+#define NEOPIXEL_CLOCK RCC_APB2Periph_GPIOB
+#define NEOPIXEL_BRIGHTNESS 16
+
 // Prototype IDs, shared with the existing CH32 development-board target.
 // Allocate a production USB PID before distributing this board commercially.
 #define USB_VID 0xcafe

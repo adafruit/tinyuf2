@@ -10,6 +10,10 @@ The USB mass-storage volume is `DAPBOOT`. Double-click RESET within 500 ms
 to enter TinyUF2. BOOT+RESET remains the WCH ROM recovery path.
 PA13 drives the active-high yellow TX status LED, so the MCU debug function
 on PA13/PA14 is disabled. Target debug pins are not driven by the bootloader.
+The PB1 GRB NeoPixel shows TinyUF2 status at reduced brightness: green when
+USB is ready, orange during writes, red before enumeration, and purple in
+the double-reset detection window. Its SysTick-based sender is adapted from
+the CH32V4x7 port and preserves the timer and interrupt state.
 This prototype uses the existing CH32 development target's cafe:babe USB IDs;
 allocate production IDs before release.
 
@@ -48,3 +52,8 @@ fast 256-byte erase reported completion without clearing programmed data
 on this prototype. Programming remains 256 bytes with readback verification.
 The existing generic CH32V203 board retains its fast-page erase path.
 This is manual bench evidence; this board is not in the automated HIL roster.
+
+The NeoPixel revision also passed both board builds, ROM installation,
+UF2 upload and application startup. Steady green was visually confirmed;
+the application's UART reached five loopback rounds with zero failures.
+Orange write activity is implemented but was not visually confirmed.
