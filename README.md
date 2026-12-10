@@ -97,7 +97,7 @@ cmake --build build --target tinyuf2-dfu-util
 | `tinyuf2-stlink`               | `STM32_Programmer_CLI`                           | stm32f3, stm32f4, stm32h5, stm32h7, stm32l4              |
 | `tinyuf2-pyocd`                | pyOCD                                            | kinetis_k32l2, lpc55, mimxrt10xx                         |
 | `tinyuf2-dfu-util`             | dfu-util to the STM32 ROM DFU bootloader         | stm32f4, stm32h5, stm32l4                                |
-| `tinyuf2-openocd`              | OpenOCD                                          | ch32v20x (WCH's fork), maxim (ADI's)                     |
+| `tinyuf2-openocd`              | OpenOCD                                          | ch32v20x (WCH's fork), maxim (ADI's), stm32h7 (ST-LINK)  |
 | `tinyuf2-sdp`                  | `sdphost`/`blhost` to the i.MX RT ROM            | mimxrt10xx, see [its README](ports/mimxrt10xx/README.md) |
 | `tinyuf2-teensy`               | `teensy_loader_cli`                              | teensy40, teensy41                                       |
 | `tinyuf2-erase-jlink`          | J-Link `JLinkExe` erase                          | boards whose `board.cmake` sets `JLINK_DEVICE`           |

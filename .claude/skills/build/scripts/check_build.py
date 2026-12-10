@@ -96,13 +96,18 @@ FLASH = {'jlink': ('tinyuf2-jlink', ('tinyuf2.jlink', 'tinyuf2.hex')), 'stlink':
          'openocd': ('tinyuf2-openocd', ('tinyuf2.hex',)),
          'esptool': ('flash', ('flash_args', 'bootloader/bootloader.bin', 'partition_table/partition-table.bin',
                                'ota_data_initial.bin', 'tinyuf2.bin'))}
-# a resolved flasher's args (agentrc's board registry): jlink's and openocd's one group is the device their flash
-# target must name; stlink's and esptool's name none (an esptool baud at most), their device is tinyuf2.device
+# a resolved flasher's args (agentrc's board registry): jlink's and a CMSIS-DAP openocd's one group is the device their
+# flash target must name; stlink's, esptool's and the other openocd forms name none (an esptool baud at most), their
+# device is tinyuf2.device
 FLASHER_ARGS = {'jlink': r'-device (\S+)', 'stlink': r'', 'esptool': r'(?:-b \d+)?',
-                'openocd': r'-f interface/cmsis-dap\.cfg -f target/(\w+)\.cfg|-f target/wch-riscv\.cfg'}
+                'openocd': r'-f interface/cmsis-dap\.cfg -f target/(\w+)\.cfg|-f target/wch-riscv\.cfg|'
+                           r'-f interface/stlink\.cfg -f target/\w+\.cfg'}
 # an openocd board on a WCH-LinkE (args `-f target/wch-riscv.cfg`, a cfg for every WCH RISC-V chip): its
 # tinyuf2.device, the chip family, and that family's port
 WCH_DEVICES = {'ch32v4x7': 'ch32v4x7'}
+# an openocd board on an ST-LINK (args `-f interface/stlink.cfg -f target/<cfg>.cfg`, a cfg per STM32 family): its
+# tinyuf2.device and that device's target cfg. stlink.cfg pins ST-LINK's own USB IDs, so it takes no vid_pid.
+STLINK_TARGETS = {'stm32h743zi': 'stm32h7x'}
 WCH_VID_PID = '0x1a86 0x8010'   # the only USB ID hathach/openocd's WCH-LinkE driver opens (wlinke.c)
 DEVICE = re.compile(r'[\w.-]+')   # a tinyuf2.device: the ST-LINK device or the Espressif chip
 VID_PID = r'0x[0-9a-fA-F]{4} 0x[0-9a-fA-F]{4}'   # an openocd flasher's one `adapter usb vid_pid` pair, its probe's
@@ -891,7 +896,16 @@ def board_flasher(board, entry, registry):
       raise Fail(f'{board}: tinyuf2.device is for stlink, esptool and WCH openocd boards; its {name} args name {m[1]}')
     if m[1] in WCH_DEVICES:
       raise Fail(f'{board}: {m[1]} is a WCH device, flashed through -f target/wch-riscv.cfg')
+    if m[1] in STLINK_TARGETS:
+      raise Fail(f'{board}: {m[1]} is an ST-LINK device, flashed through {" ".join(openocd_cfgs(m[1]))}')
     device = m[1]
+  elif name == 'openocd' and fl['args'].startswith('-f interface/stlink.cfg '):
+    if not (isinstance(device, str) and fl['args'] == ' '.join(openocd_cfgs(device))):
+      raise Fail(f'{board}: an ST-LINK openocd board needs tinyuf2.device naming the device its target cfg is for, '
+                 f'one of {sorted(STLINK_TARGETS)}, not {device!r}')
+    if 'vid_pid' in fl:
+      raise Fail(f'{board}: an ST-LINK openocd flasher takes no vid_pid: interface/stlink.cfg sets its own')
+    return fl, device
   elif name == 'openocd' and not (isinstance(device, str) and WCH_DEVICES.get(device) == port_of(board)):
     raise Fail(f'{board}: a WCH openocd board needs tinyuf2.device naming its chip family, one of '
                f'{sorted(k for k, v in WCH_DEVICES.items() if v == port_of(board))}, not {device!r}')
@@ -925,10 +939,11 @@ def roster_flasher(config, board):
   ESP-IDF takes the tty at flash time (ESPPORT), which the runner resolves from the bridge's or the USJ's serial."""
   fl, device = board_flasher(board, roster_entry(config, board), hil_boards())
   name, uid = fl['name'], fl['uid']
-  flasher = {'name': name, 'uid': uid, 'device': device, **({'vid_pid': fl['vid_pid']} if name == 'openocd' else {})}
+  flasher = {'name': name, 'uid': uid, 'device': device, **({'vid_pid': fl['vid_pid']} if 'vid_pid' in fl else {})}
   # openocd: the one on PATH, which the runner's flash provider runs too
   defines = {'jlink': [f'JLINK_OPTION=-USB {uid} -ExitOnError 1 -NoGui 1'], 'stlink': [f'STLINK_SERIAL={uid}'],
-             'openocd': ['OPENOCD=openocd', f'OPENOCD_SERIAL={uid}', f'OPENOCD_VID_PID={fl.get("vid_pid")}']}
+             'openocd': ['OPENOCD=openocd', f'OPENOCD_SERIAL={uid}',
+                         *([f'OPENOCD_VID_PID={fl["vid_pid"]}'] if 'vid_pid' in fl else [])]}
   return flasher, defines.get(name, [])
 
 
@@ -963,6 +978,8 @@ def openocd_cfgs(device):
   """The interface and target cfgs an openocd flasher's args name for `device`."""
   if device in WCH_DEVICES:
     return ['-f', 'target/wch-riscv.cfg']
+  if device in STLINK_TARGETS:
+    return ['-f', 'interface/stlink.cfg', '-f', f'target/{STLINK_TARGETS[device]}.cfg']
   return ['-f', 'interface/cmsis-dap.cfg', '-f', f'target/{device}.cfg']
 
 
@@ -989,10 +1006,12 @@ def flash_binding(flasher, root, ninja):
     ok = cd == f'cd {root}' and Path(argv[0]).name == 'STM32_Programmer_CLI' and argv[1:] == [
       '--connect', 'port=swd', f'sn={flasher["uid"]}', '--write', str(root / inputs[0]), '--go']
   elif ok and flasher['name'] == 'openocd':
-    # the probe by serial and USB ID, the roster's interface and target cfgs, and the build's HEX
+    # the probe by serial and USB ID (an ST-LINK's from stlink.cfg), the roster's interface and target cfgs, and the
+    # build's HEX
+    vid_pid = ['-c', f'adapter usb vid_pid {flasher["vid_pid"]}'] if 'vid_pid' in flasher else []
     ok = cd == f'cd {root}' and shlex.split(cmd) == [
-      'openocd', '-c', 'tcl_port disabled; gdb_port disabled', '-c', f'adapter serial {flasher["uid"]}', '-c',
-      f'adapter usb vid_pid {flasher["vid_pid"]}', *openocd_cfgs(flasher['device']),
+      'openocd', '-c', 'tcl_port disabled; gdb_port disabled', '-c', f'adapter serial {flasher["uid"]}', *vid_pid,
+      *openocd_cfgs(flasher['device']),
       '-c', f'init; halt; program {root / inputs[0]}', '-c', 'reset', '-c', 'exit']
   elif ok:
     argv = shlex.split(cmd)

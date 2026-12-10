@@ -75,12 +75,12 @@ FLASH_LIMITS = {'LPC55S69_M33_0': (0, 0x9D800), 'MIMXRT1062xxx6A': (0x60000000, 
 # by a board's kind, its firmware and battery: a J-Link, ST-LINK or openocd Cortex-M board, or an Espressif one whatever
 # transport installs it (board['flasher'])
 STEPS = {'jlink': ('install', 'dfu', 'copy', 'app-ran', 'reenter')}
-STEPS['stlink'] = STEPS['openocd'] = STEPS['wch'] = STEPS['jlink']
+STEPS['stlink'] = STEPS['openocd'] = STEPS['stlink-openocd'] = STEPS['wch'] = STEPS['jlink']
 STEPS['esp'] = STEPS['jlink'] + ('recopy',)
 # run --update-record: the update battery (SKILL.md Execution, Update), J-Link boards of UPDATE_PORTS only
 STEPS['update'] = ('install', 'dfu', 'update-variant', 'update', 'interrupt', 'recover')
 REENTRY = {'jlink': ('retained-register',), 'stlink': ('retained-register',), 'openocd': ('retained-register',),
-           'wch': ('retained-register',),
+           'stlink-openocd': ('retained-register',), 'wch': ('retained-register',),
            'esp': ('dfu-detach',)}
 REENTRY_METHODS = sorted({m for v in REENTRY.values() for m in v})
 PROTECTED = {'hil_test.py', 'farm_check'}   # hil_lock.PROTECTED_REASONS, checked at load
@@ -111,6 +111,9 @@ STM32_PROGRAMMER_CLI = 'STM32_Programmer_CLI'
 # 0x484 names the H56x/573 family only, so the size pins the part; 0x450 names STM32H742/743/753/750 (RM0433 Rev 8
 # DBGMCU_IDC) and 2 MBytes their xI parts, which share the H743ZI's flash map (RM0433 Rev 8 Table 15)
 STLINK_CHIPS = {'stm32h563zi': ('0x484', '2 MBytes'), 'stm32h743zi': ('0x450', '2 MBytes')}
+# the same identity through openocd on an ST-LINK, as `program` logs it probing each bank (hathach/openocd 4c9931a,
+# stm32h7x.c stm32h7_probe): the part DBGMCU_IDC names and the flash size register's value
+OPENOCD_STLINK_CHIPS = {'stm32h743zi': ('STM32H74x/75x', '2048k')}
 ANSI = re.compile(r'\x1b\[[0-?]*[ -/]*[@-~]')   # any CSI sequence: esptool 5.2.0 and 5.3.1 move the cursor off a TTY too
 # each script operation's success line, by its first word (bench, v2.23.0)
 STLINK_DONE = {'-halt': 'Core halted', '-run': 'Core run', '-rst': 'Software reset is performed',
@@ -193,12 +196,13 @@ def load_board(config, name):
     port = cb.port_of(name)
   except cb.Fail as e:
     raise Refused(f'{name}: the roster names a board by its TinyUF2 name: {e}')
+  kind = board_kind(fl['name'], port, device)
   if fl['name'] == 'esptool':
     if device not in esp.BOOTLOADER_OFFSET or port != 'espressif':
       raise Refused(f'{name}: esptool is supported for espressif chips {sorted(esp.BOOTLOADER_OFFSET)} only')
   elif device not in FLASH_LIMITS:
     raise Refused(f'{name}: no programming limits known for {fl["name"]} device {device}')
-  elif fl['name'] == 'stlink' and device not in STLINK_CHIPS:
+  elif device not in {'stlink': STLINK_CHIPS, 'stlink-openocd': OPENOCD_STLINK_CHIPS}.get(kind, (device,)):
     raise Refused(f'{name}: no chip identity known for ST-LINK device {device}')
   power = t.get('usbPower')
   if power is not None:
@@ -208,16 +212,18 @@ def load_board(config, name):
     if fl['name'] != 'jlink':
       raise Refused(f'{name}: tinyuf2.usbPower is for J-Link boards only')
   return {'name': name, 'lock': lock, 'uid': b['uid'], 'flasher': fl['name'], 'probe': fl['uid'], 'device': device,
-          'entry': fl, 'kind': board_kind(fl['name'], port, device), 'if': JLINK_IF, 'speed': JLINK_SPEED,
+          'entry': fl, 'kind': kind, 'if': JLINK_IF, 'speed': JLINK_SPEED,
           'port': port, 'reentry': t.get('reentry'), 'usbPower': power, 'routes': board_routes(name, port, device, t),
           'route': None}
 
 
 def board_kind(flasher, port, device):
-  """Its battery: Espressif whatever installs it, WCH's RISC-V openocd battery for a cb.WCH_DEVICES device, else its
-  flasher's."""
+  """Its battery: Espressif whatever installs it, WCH's RISC-V openocd battery for a cb.WCH_DEVICES device, the
+  ST-LINK openocd battery for a cb.STLINK_TARGETS device flashed by openocd, else its flasher's."""
   if port == 'espressif':
     return 'esp'
+  if flasher == 'openocd' and device in cb.STLINK_TARGETS:
+    return 'stlink-openocd'
   return 'wch' if device in cb.WCH_DEVICES else flasher
 
 
@@ -1874,17 +1880,19 @@ class InUse(Refused):
 
 
 def flasher_of(board):
-  """The board's roster flasher as agentrc's flash provider names it: its probe serial, an openocd probe's vid_pid."""
+  """The board's roster flasher as agentrc's flash provider names it: its probe serial, an openocd probe's vid_pid
+  (none on an ST-LINK, whose interface cfg names its own)."""
   return {'name': board['flasher'], 'uid': board['probe'],
-          **({'vid_pid': board['entry']['vid_pid']} if board['flasher'] == 'openocd' else {})}
+          **({'vid_pid': board['entry']['vid_pid']} if 'vid_pid' in board['entry'] else {})}
 
 
 def probe_busy(board):
   """The busy check of a board's task (`hil` Board locks): the processes agentrc's hil_flash.probe_users sees using the
   board's probe, [{pid, cmd}] (any STM32_Programmer_CLI for an ST-LINK board, by agentrc's rule); a StepFail when the
-  check cannot decide."""
+  check cannot decide. The install route's whole flasher: agentrc tells an openocd ST-LINK, and the USB IDs to look its
+  probe up under, from its args."""
   try:
-    return provider().probe_users(flasher_of(board))
+    return provider().probe_users(board['route'] or board['entry'])
   except (provider().ProbeCheckInconclusive, ValueError) as e:
     raise StepFail(str(e)) from None
 
@@ -2890,10 +2898,12 @@ class OpenocdBattery(Battery):
     hexp, ops, flasher = str(files['hex']), [], dict(self.probe.flasher, verify=False)
     ev = self.flash_target(files['flash'], lambda run: ops.append(provider().flash_openocd(
                              flasher, hexp, timeout=CMSIS_DAP_TIMEOUT, run=run)) or ops[-1],
-                           lambda code, out: judge_openocd_target(code, out, ops[-1].attempts[-1].cmd, hexp,
-                                                                  self.probe.failure),
+                           lambda code, out: self.judge_program(code, out, ops[-1].attempts[-1].cmd, hexp),
                            lambda code, out: self.probe.failure(out)['beforeTarget'], 'openocd', CMSIS_DAP_TIMEOUT)
     return self.read_back_install(ev, files, 'halt', 'reset run')
+
+  def judge_program(self, code, out, cmd, hexp):
+    return judge_openocd_target(code, out, cmd, hexp, self.probe.failure)
 
   def sysreset(self):
     return self.probe.sysreset()
@@ -2910,6 +2920,33 @@ class OpenocdBattery(Battery):
       raise StepFail('the fixture image does not read back from the app start')
     first, second = openocd_regs(out)
     return self.app_evidence(first, second, mdw_value(out, SCB_VTOR))
+
+
+# st-link (hathach/openocd 4c9931a, stlink_usb.c): no ST-LINK of the serial logs "open failed"; an opened one logs its
+# version line before any target access
+STLINK_NO_PROBE, STLINK_CONTACT = 'Error: open failed', 'STLINK V'
+
+
+class StlinkOpenocdProbe(OpenocdProbe):
+  """openocd sessions on an ST-LINK, through interface/stlink.cfg."""
+
+  def failure(self, out):
+    return openocd_failure(out, STLINK_NO_PROBE, STLINK_CONTACT)
+
+
+class StlinkOpenocdBattery(OpenocdBattery):
+  """The openocd battery on an ST-LINK board. Its install's `program` names the chip it probed, which must be the
+  roster's, as STM32CubeProgrammer's connect does on an stlink board."""
+
+  PROBE = StlinkOpenocdProbe
+
+  def judge_program(self, code, out, cmd, hexp):
+    ev = super().judge_program(code, out, cmd, hexp)
+    part, size = OPENOCD_STLINK_CHIPS[self.b['device']]
+    if not (re.search(rf'^Info : Device: {re.escape(part)}$', out, re.M) and
+            re.search(rf'^Info : flash size probed value {size}$', out, re.M)):
+      raise StepFail(f'the flash did not probe the roster\'s {self.b["device"]} ({part}, {size})', self.probe.failure(out))
+    return ev
 
 
 # wch-riscv (hathach/openocd 4c9931a, WCH-LinkE): a `reset run` drops the core's debug state, and the next poll logs
@@ -3245,8 +3282,8 @@ class EspBattery(Battery):
                                      claim='a fresh copy boots the app after re-entry'))
 
 
-BATTERIES = {'jlink': Battery, 'stlink': StlinkBattery, 'openocd': OpenocdBattery, 'wch': WchBattery,
-             'esp': EspBattery}
+BATTERIES = {'jlink': Battery, 'stlink': StlinkBattery, 'openocd': OpenocdBattery,
+             'stlink-openocd': StlinkOpenocdBattery, 'wch': WchBattery, 'esp': EspBattery}
 
 
 TERM_SIGNALS = {signal.SIGTERM, signal.SIGINT}
