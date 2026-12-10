@@ -31,8 +31,19 @@
 
 #define CH32_UUID    ((volatile uint32_t *) 0x1FFFF7E8UL)
 
-#define BOARD_PAGE_SIZE  0x800
+#define FLASH_SECTOR_SIZE 4096
 #define FLASH_ADDR_PHY_BASE  0x08000000UL
+
+#ifndef LED_MODE
+#define LED_MODE GPIO_Mode_Out_OD
+#endif
+
+void SW_Handler(void) __attribute__((interrupt, used));
+
+#if BOARD_FLASH_SECTOR_ERASE
+// One bit per 4 KB sector, covering the family's maximum 480 KB flash.
+static uint8_t erased_sectors[16];
+#endif
 
 //--------------------------------------------------------------------+
 // MACRO TYPEDEF CONSTANT ENUM DECLARATION
@@ -57,15 +68,28 @@ uint32_t SysTick_Config(uint32_t ticks) {
 void board_init(void) {
   __disable_irq();
 
+#if BOARD_FLASH_ENHANCED
+  // The G6 has 32 KB of fast flash plus 192 KB accessed in enhanced mode.
+  // Enable it before inspecting or entering an application beyond 32 KB.
+  FLASH_Unlock_Fast();
+  FLASH_Enhance_Mode(ENABLE);
+  FLASH_Lock_Fast();
+#endif
+
   // double tap use backup register: enable PWR and BKP clock, and BKP write enable
   RCC_APB1PeriphClockCmd(RCC_APB1Periph_BKP | RCC_APB1Periph_PWR, ENABLE);
   PWR->CTLR |= PWR_CTLR_DBP;
 
   RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOA, ENABLE);
 
+#if BOARD_DISABLE_SWJ
+  RCC_APB2PeriphClockCmd(RCC_APB2Periph_AFIO, ENABLE);
+  GPIO_PinRemapConfig(GPIO_Remap_SWJ_Disable, ENABLE);
+#endif
+
   GPIO_InitTypeDef GPIO_InitStructure = {
       .GPIO_Pin = LED_PIN,
-      .GPIO_Mode = GPIO_Mode_Out_OD,
+      .GPIO_Mode = LED_MODE,
       .GPIO_Speed = GPIO_Speed_50MHz,
   };
   GPIO_Init(LED_PORT, &GPIO_InitStructure);
@@ -95,6 +119,12 @@ void board_init(void) {
 }
 
 void board_teardown(void) {
+  __disable_irq();
+  board_timer_stop();
+  for (unsigned i = 0; i < 8; i++) {
+    NVIC->IRER[i] = 0xffffffff;
+    NVIC->IPRR[i] = 0xffffffff;
+  }
 }
 
 void board_dfu_init(void) {
@@ -125,7 +155,7 @@ void board_reset(void) {
 }
 
 void board_dfu_complete(void) {
-  // Mostly reset
+  TINYUF2_DBL_TAP_REG = DBL_TAP_MAGIC_QUICK_BOOT;
   NVIC_SystemReset();
 }
 
@@ -133,14 +163,27 @@ bool board_app_valid(void) {
   uint32_t app_start_contents = *((volatile uint32_t const*) ADDR_ABS(BOARD_FLASH_APP_START));
   TUF2_LOG1_HEX(app_start_contents);
   // for ch32 after erased the flash value is 0xe339e339 (mentioned in RM) instead of 0xffffffff
-  return app_start_contents != 0xe339e339;
+  // Accept the RISC-V JAL or compressed jump used by the reset vector.
+  return (app_start_contents & 0x7f) == 0x6f || (app_start_contents & 0xe003) == 0xa001;
 }
 
 // Jump to application code
 void board_app_jump(void) {
-  TUF2_LOG2("Jump to app\r\n");
-  board_timer_stop();
-  asm volatile("j __flash_boot_size");
+  // WCH startup enters user mode. The application's startup must run in
+  // machine mode to initialize its CSRs, as in the CH32V4x7 port.
+  NVIC_EnableIRQ(Software_IRQn);
+  NVIC_SetPendingIRQ(Software_IRQn);
+  __enable_irq();
+  while (1) {}
+}
+
+void SW_Handler(void) {
+  __disable_irq();
+  NVIC_DisableIRQ(Software_IRQn);
+  NVIC_ClearPendingIRQ(Software_IRQn);
+  __asm volatile(".option push\n.option arch, +zifencei\nfence.i\n.option pop\n"
+                 "la t0, __flash_boot_size\njr t0" ::: "t0", "memory");
+  __builtin_unreachable();
 }
 
 uint8_t board_usb_get_serial(uint8_t serial_id[16]) {
@@ -201,7 +244,9 @@ int board_uart_write(void const* buf, int len) {
 // Flash
 //--------------------------------------------------------------------+
 void board_flash_init(void) {
-  // nothing to do
+#if BOARD_FLASH_SECTOR_ERASE
+  memset(erased_sectors, 0, sizeof(erased_sectors));
+#endif
 }
 
 uint32_t board_flash_size(void) {
@@ -217,20 +262,64 @@ void board_flash_flush(void) {
 }
 
 bool board_flash_write(uint32_t addr, void const* data, uint32_t len) {
-  TUF2_ASSERT(len == 256);
+  const uint32_t offset = ADDR_BASE0(addr);
+  if (len != 256 || (offset & 255) != 0 || offset < BOARD_FLASH_APP_START ||
+      offset >= BOARD_FLASH_SIZE || len > BOARD_FLASH_SIZE - offset) {
+    return false;
+  }
 
   addr = ADDR_ABS(addr);
+#if BOARD_FLASH_SECTOR_ERASE
+  const uint32_t sector = offset / FLASH_SECTOR_SIZE;
+  const uint8_t mask = 1u << (sector % 8);
+  if (sector >= sizeof(erased_sectors) * 8 ||
+      sector * FLASH_SECTOR_SIZE < BOARD_FLASH_APP_START) {
+    return false;
+  }
+#endif
 
+  // Follow WCH's flash example: keep USB and timer interrupt handlers out of
+  // the fast-page erase/program sequence.
+  uint32_t irq_state;
+  __asm volatile("csrr %0, 0x800" : "=r"(irq_state));
+  __disable_irq();
   FLASH_Unlock_Fast();
-
+#if BOARD_FLASH_ENHANCED
+  // RM section 32.3 requires leaving enhanced reads before any erase/program.
+  FLASH_Enhance_Mode(DISABLE);
+#endif
+  FLASH_ClearFlag(FLASH_FLAG_EOP | FLASH_FLAG_WRPRTERR);
+  bool success = true;
+#if BOARD_FLASH_SECTOR_ERASE
+  // Fast 256-byte erases did not clear programmed data on the G6 prototype.
+  // Erase each sector once so later UF2 blocks preserve earlier page writes.
+  if (!(erased_sectors[sector / 8] & mask)) {
+    success = FLASH_ErasePage(ADDR_ABS(sector * FLASH_SECTOR_SIZE)) == FLASH_COMPLETE;
+    if (success) {
+      erased_sectors[sector / 8] |= mask;
+    }
+  }
+#else
   FLASH_ErasePage_Fast(addr);
-  FLASH_ProgramPage_Fast(addr, (uint32_t*) (uintptr_t ) data);
+  success = !(FLASH->STATR & FLASH_FLAG_WRPRTERR);
+#endif
+  if (success) {
+    FLASH_ClearFlag(FLASH_FLAG_EOP | FLASH_FLAG_WRPRTERR);
+    FLASH_ProgramPage_Fast(addr, (uint32_t*) (uintptr_t) data);
+    success = !(FLASH->STATR & FLASH_FLAG_WRPRTERR);
+  }
 
+#if BOARD_FLASH_ENHANCED
+  FLASH_Enhance_Mode(ENABLE);
+#endif
   FLASH_Lock_Fast();
+  FLASH_Lock();
+  __asm volatile("csrw 0x800, %0" :: "r"(irq_state) : "memory");
 
   // verify contents
-  if (memcmp((void*) addr, data, len) != 0) {
+  if (!success || memcmp((void*) addr, data, len) != 0) {
     TUF2_LOG1("Failed to write\r\n");
+    return false;
   }
 
   return true;
