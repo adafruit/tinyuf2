@@ -15,7 +15,12 @@ add_executable(tinyuf2
   ${TOP}/lib/tinyusb/src/portable/wch/dcd_ch32_usbfs.c
   )
 target_link_options(tinyuf2 PUBLIC
+  "LINKER:--defsym=__flash_size=${LD_FLASH_SIZE}"
+  "LINKER:--defsym=__ram_size=${LD_RAM_SIZE}"
   "LINKER:--script=${CMAKE_CURRENT_LIST_DIR}/linker/${CH32_FAMILY}_boot.ld"
+  )
+set_property(TARGET tinyuf2 APPEND PROPERTY LINK_DEPENDS
+  "${CMAKE_CURRENT_LIST_DIR}/linker/${CH32_FAMILY}_boot.ld"
   )
 
 family_configure_tinyuf2(tinyuf2 OPT_MCU_CH32V20X)
