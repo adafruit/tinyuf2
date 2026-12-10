@@ -14,8 +14,8 @@ The PB1 GRB NeoPixel shows TinyUF2 status at reduced brightness: green when
 USB is ready, orange during writes, red before enumeration, and purple in
 the double-reset detection window. Its SysTick-based sender is adapted from
 the CH32V4x7 port and preserves the timer and interrupt state.
-This prototype uses the existing CH32 development target's cafe:babe USB IDs;
-allocate production IDs before release.
+The bootloader uses Adafruit USB VID:PID `239A:0189`, assigned to
+CH32V203 DAP UART in `MBAdafruitBoards/Production/usb_vid_pid.csv`.
 
 Build with the existing TinyUF2 CMake workflow:
 

@@ -17,10 +17,9 @@
 #define NEOPIXEL_CLOCK RCC_APB2Periph_GPIOB
 #define NEOPIXEL_BRIGHTNESS 16
 
-// Prototype IDs, shared with the existing CH32 development-board target.
-// Allocate a production USB PID before distributing this board commercially.
-#define USB_VID 0xcafe
-#define USB_PID 0xbabe
+// Bootloader allocation in MBAdafruitBoards/Production/usb_vid_pid.csv.
+#define USB_VID 0x239a
+#define USB_PID 0x0189
 #define USB_MANUFACTURER "Adafruit"
 #define USB_PRODUCT "CH32V203 DAP UART"
 #define UF2_PRODUCT_NAME USB_MANUFACTURER " " USB_PRODUCT
