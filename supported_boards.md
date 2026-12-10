@@ -1,5 +1,11 @@
 # Supported Boards
 
+## ch32v20x
+
+| Board | Name | VID PID | URL |
+| --- | --- | --- | --- |
+| adafruit_ch32v203_dap | Adafruit CH32V203 DAP UART | 0x239A:0x0189 | https://www.adafruit.com |
+
 ## ch32v4x7
 
 | Board | Name | VID PID | URL |
