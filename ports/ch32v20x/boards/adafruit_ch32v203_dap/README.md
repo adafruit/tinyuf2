@@ -1,23 +1,58 @@
 # Adafruit CH32V203 DAP UART rev A
 
-CH32V203G6U6, internal 96 MHz clock, 10 KB RAM and 224 KB flash with
-enhanced reads enabled. TinyUF2 occupies the first 24 KB; applications must
-be linked at `0x6000` and use UF2 family `0x699b62ec`.
-Use a 96 MHz application clock too: enhanced flash access runs at SYSCLK/2
-and must stay at or below 60 MHz, while USB needs a 48 MHz clock.
+TinyUF2 lets you update the board's firmware by copying a UF2 file to a USB
+drive. Normal updates use your operating system's built-in USB storage
+driver; no Zadig setup is needed.
 
-The USB mass-storage volume is `DAPBOOT`. Double-click RESET within 500 ms
-to enter TinyUF2. BOOT+RESET remains the WCH ROM recovery path.
-PA13 drives the active-high yellow TX status LED, so the MCU debug function
-on PA13/PA14 is disabled. Target debug pins are not driven by the bootloader.
-The PB1 GRB NeoPixel shows TinyUF2 status at reduced brightness: green when
-USB is ready, orange during writes, red before enumeration, and purple in
-the double-reset detection window. Its SysTick-based sender is adapted from
-the CH32V4x7 port and preserves the timer and interrupt state.
-The bootloader uses Adafruit USB VID:PID `239A:0189`, assigned to
-CH32V203 DAP UART in `MBAdafruitBoards/Production/usb_vid_pid.csv`.
+## Updating firmware
 
-Build with the existing TinyUF2 CMake workflow:
+1. Connect the board to your computer with a USB data cable.
+2. Double-click **RESET** within 500 ms. A drive named **DAPBOOT** appears.
+3. Copy a UF2 application built for this board to **DAPBOOT**.
+4. The board restarts automatically and runs the application.
+
+The NeoPixel indicates bootloader status:
+
+| Color | Status |
+| --- | --- |
+| Green | USB connected and ready for a UF2 file |
+| Orange activity | Writing firmware |
+| Red | Waiting for USB enumeration |
+| Purple | Brief double-reset detection window |
+
+The yellow TX LED also indicates bootloader activity. The bootloader does
+not drive the target SWD/JTAG signals.
+
+## Application requirements
+
+| Setting | Value |
+| --- | --- |
+| Microcontroller | CH32V203G6U6 |
+| Clock | 96 MHz internal oscillator |
+| RAM | 10 KB |
+| Total flash | 224 KB |
+| Bootloader reservation | First 24 KB |
+| Application start address | `0x6000` |
+| Available application flash | 200 KB |
+| UF2 family ID | `0x699b62ec` |
+| Bootloader USB VID:PID | `239A:0189` |
+
+Use a 96 MHz application clock with enhanced flash reads enabled. An
+application linked at address zero will not work with this bootloader.
+Timing-sensitive NeoPixel code must stay in the first 32 KB of flash,
+below `0x8000`.
+
+To convert a binary already linked for `0x6000`, run from the TinyUF2
+repository root, then copy `app.uf2` to **DAPBOOT**:
+
+```sh
+python lib/uf2/utils/uf2conv.py -c -f 0x699b62ec -b 0x6000 -o app.uf2 app.bin
+```
+
+## Building TinyUF2
+
+Run these commands from the repository root with the RISC-V toolchain and
+CMake installed:
 
 ```sh
 git submodule update --init lib/tinyusb lib/uf2
@@ -26,34 +61,14 @@ cmake -S ports/ch32v20x -B build-dap -DBOARD=adafruit_ch32v203_dap
 cmake --build build-dap
 ```
 
-Install the bootloader through WCH ROM ISP. Erase any previous application
-first when changing the application offset; otherwise bytes from the old
-image at `0x6000` could be mistaken for a reset vector. Do not change the
-device's option bytes. Windows ROM ISP uses WCH's official driver; normal
-TinyUF2 updates use the built-in USB storage driver.
+## Initial installation and recovery
 
-Convert an application linked for `0x6000`, then copy it to `DAPBOOT`:
+To enter the WCH ROM loader, hold **BOOT**, press and release **RESET**, then
+release **BOOT**. Install or restore TinyUF2 through WCH ROM ISP.
+On Windows, this recovery method requires the official
+[WCH CH372/CH375 driver](https://www.wch-ic.com/downloads/CH372DRV_ZIP.html).
 
-```sh
-python lib/uf2/utils/uf2conv.py -c -f 0x699b62ec -b 0x6000 -o app.uf2 app.bin
-```
-
-The Arduino profile and bench test live in
-[Adafruit_Arduino_Tester_Code](https://github.com/adafruit/Adafruit_Arduino_Tester_Code/pull/61).
-Use its **Adafruit CH32V203 DAP UART (TinyUF2)** profile, not the zero-offset
-ROM-upload profile. Timing-sensitive NeoPixel code must stay below `0x8000`.
-
-Bench-tested on rev A, 2026-12-10: two UF2 uploads, automatic application
-startup, double-click RESET re-entry, exact 29,584-byte application readback,
-and power-cycle startup passed. LEDs were visually confirmed and UART
-loopback reached 19 rounds with zero failures after the power cycle.
-The board uses standard 4 KB erases once per sector per session because
-fast 256-byte erase reported completion without clearing programmed data
-on this prototype. Programming remains 256 bytes with readback verification.
-The existing generic CH32V203 board retains its fast-page erase path.
-This is manual bench evidence; this board is not in the automated HIL roster.
-
-The NeoPixel revision also passed both board builds, ROM installation,
-UF2 upload and application startup. Steady green was visually confirmed;
-the application's UART reached five loopback rounds with zero failures.
-Orange write activity is implemented but was not visually confirmed.
+When switching from a zero-offset application to TinyUF2, erase the previous
+application before installing the bootloader. Leave the device's option
+bytes unchanged. Once TinyUF2 is installed, use double-click RESET and
+**DAPBOOT** for normal application updates.
