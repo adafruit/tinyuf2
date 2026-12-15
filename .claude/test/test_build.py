@@ -1399,6 +1399,42 @@ class HilRecord(FakeTools, unittest.TestCase):
       cb.flash_binding(flasher, root, self.openocd_tree(root, options=options,
                                                         cfgs='-f interface/cmsis-dap.cfg -f target/wch-riscv.cfg'))
 
+  def test_an_stlink_openocd_flasher_names_its_device_by_tinyuf2_device_and_no_usb_id(self):
+    entry = {'name': 'stm32h743nucleo', 'uid': 'S', 'probe': '004C00343137510F39383538',
+             'tinyuf2': {'device': 'stm32h743zi'}}
+    self.roster.write_text(json.dumps({'boards': [entry]}))
+    self.assertEqual(cb.roster_flasher(self.config, 'stm32h743nucleo'),
+                     ({'name': 'openocd', 'uid': '004C00343137510F39383538', 'device': 'stm32h743zi'},
+                      ['OPENOCD=openocd', 'OPENOCD_SERIAL=004C00343137510F39383538']))
+    bench = {'name': 'openocd', 'uid': '0023ab', 'args': '-f interface/stlink.cfg -f target/stm32h7x.cfg'}
+    for what, board, err in (
+        ('no device', dict(entry, tinyuf2={}), 'needs tinyuf2.device naming the device its target cfg is for'),
+        ('a device of no ST-LINK target', dict(entry, tinyuf2={'device': 'stm32h563zi'}), 'needs tinyuf2.device'),
+        ('another family cfg', {'name': 'stm32h743nucleo', 'uid': 'S', 'tinyuf2': {'device': 'stm32h743zi'},
+                                'flasher': dict(bench, args='-f interface/stlink.cfg -f target/stm32h5x.cfg')},
+         'needs tinyuf2.device'),
+        ('a USB ID', {'name': 'stm32h743nucleo', 'uid': 'S', 'tinyuf2': {'device': 'stm32h743zi'},
+                      'flasher': dict(bench, vid_pid='0x0483 0x374e')}, 'takes no vid_pid'),
+        # its build binds the ST-LINK cfgs, which the CMSIS-DAP flasher would not run
+        ('CMSIS-DAP args naming it', {'name': 'stm32h743nucleo', 'uid': 'S', 'flasher': dict(
+          bench, vid_pid='0x0d28 0x0204', args='-f interface/cmsis-dap.cfg -f target/stm32h743zi.cfg')},
+         'stm32h743zi is an ST-LINK device, flashed through -f interface/stlink.cfg -f target/stm32h7x.cfg')):
+      self.roster.write_text(json.dumps({'boards': [board]}))
+      with self.subTest(what), self.assertRaisesRegex(cb.Fail, err):
+        cb.roster_flasher(self.config, 'stm32h743nucleo')
+
+  def test_the_generated_stlink_openocd_target_names_stlink_cfg_and_the_family_cfg(self):
+    flasher = {'name': 'openocd', 'uid': '004C00343137510F39383538', 'device': 'stm32h743zi'}
+    root, serial = self.tmp / 's', '-c "adapter serial 004C00343137510F39383538"'
+    cfgs = '-f interface/stlink.cfg -f target/stm32h7x.cfg'
+    self.assertEqual(cb.flash_binding(flasher, root, self.openocd_tree(root, options=serial, cfgs=cfgs))['target'],
+                     'tinyuf2-openocd')
+    for what, tree in (('a USB ID', dict(options=serial + ' -c "adapter usb vid_pid 0x0483 0x374e"', cfgs=cfgs)),
+                       ('CMSIS-DAP', dict(options=serial, cfgs='-f interface/cmsis-dap.cfg -f target/stm32h7x.cfg')),
+                       ('another family', dict(options=serial, cfgs='-f interface/stlink.cfg -f target/stm32h5x.cfg'))):
+      with self.subTest(what), self.assertRaisesRegex(cb.Fail, 'does not flash'):
+        cb.flash_binding(flasher, root, self.openocd_tree(root, **tree))
+
   def test_an_esptool_flasher_may_name_the_chips_usj_by_its_mac_form_serial(self):
     usj = '30:ED:A0:00:00:01'   # no registered probe's
     self.roster.write_text(json.dumps({'boards': [{'name': 'espressif_esp32s31_func_core', 'uid': '30EDA0F40A94',

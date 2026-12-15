@@ -27,13 +27,13 @@ NOW = {'head': 'h' * 40, 'submodules': {'lib/tinyusb': 't' * 40}, 'deps': {}, 'd
 IDF = {'mode': 'docker', 'ciVersion': 'v6.1', 'image': 'espressif/idf:v6.1'}
 ARM_GCC = 'arm-none-eabi-gcc (Arm GNU Toolchain 14.2.Rel1 (Build arm-14.52)) 14.2.1 20241119'   # 14.2.rel1's, measured
 RISCV_GCC = 'riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 13.2.0'   # 13.2.0-2's, measured
-# cmake boards' uids and the flashers agentrc's board registry gives them: a J-Link board and an ST-LINK one
-# (test/hil/ci.json)
+# cmake boards' uids and the flashers agentrc's board registry gives them: a J-Link board and an ST-LINK one, flashed
+# by openocd (test/hil/ci.json)
 CMAKE_BOARDS = {
   'imxrt1064_evk': ('BAE96FB95AFA6DBB8F00005002001200',
                     {'name': 'jlink', 'uid': '000725299165', 'device': 'MIMXRT1064xxx6A'}),
   'stm32h743nucleo': ('110018000951383432343236',
-                      {'name': 'stlink', 'uid': '004C00343137510F39383538', 'device': 'stm32h743zi'}),
+                      {'name': 'openocd', 'uid': '004C00343137510F39383538', 'device': 'stm32h743zi'}),
 }
 with contextlib.suppress(ht.Refused):   # before setUp moves cb.ROOT
   ht.board_registry()
@@ -65,7 +65,7 @@ class Hosted(unittest.TestCase):
     self.out = self.tmp / 'out'
 
   def write_roster(self):
-    cmake = [{'name': b, 'uid': uid, 'probe': fl['uid'], 'tinyuf2': {'device': fl['device']} if fl['name'] == 'stlink' else {}}
+    cmake = [{'name': b, 'uid': uid, 'probe': fl['uid'], 'tinyuf2': {'device': fl['device']} if fl['name'] != 'jlink' else {}}
              for b, (uid, fl) in CMAKE_BOARDS.items()]
     self.roster.write_text(json.dumps({'boards': [entry(BOARD), entry(OTHER), *cmake]}))
 

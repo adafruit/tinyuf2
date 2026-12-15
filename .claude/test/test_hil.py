@@ -423,7 +423,8 @@ class Roster(Tmp):
         fl = ht.board_registry().resolve(e)['flasher']
         self.assertEqual((b['entry'], b['flasher'], b['probe']), (fl, fl['name'], fl['uid']))
         self.assertEqual(b['lock'], ht.board_registry().registry()[e['probe']]['name'])
-        if fl['name'] in ('stlink', 'esptool') or b['kind'] == 'wch':   # wch-riscv.cfg names no chip family
+        # wch-riscv.cfg names no chip family, an ST-LINK's target cfg a family, not the chip
+        if fl['name'] in ('stlink', 'esptool') or b['kind'] in ('wch', 'stlink-openocd'):
           self.assertEqual(b['device'], e['tinyuf2']['device'])
         else:
           self.assertNotIn('device', e.get('tinyuf2', {}))
@@ -6013,20 +6014,27 @@ class StlinkRoster(Tmp):
         with self.subTest(device), self.assertRaisesRegex(ht.Refused, err):
           ht.load_board(entry(device), 'stm32h563_nucleo')
 
-  def test_stm32h743nucleo_loads_as_an_stlink_board_and_its_chip_is_identified(self):
+  def test_stm32h743nucleo_loads_as_an_stlink_openocd_board(self):
     cfg = self.tmp / 'local.json'
     cfg.write_text(json.dumps({'boards': [{'name': 'stm32h743nucleo', 'uid': '110018000951383432343236',
                                            'probe': '004C00343137510F39383538',
                                            'tinyuf2': {'device': 'stm32h743zi'}}]}))
-    b = self.load(cfg, 'stm32h743nucleo')   # its ST-LINK from agentrc's board registry
-    self.assertEqual((b['probe'], b['device']), ('004C00343137510F39383538', 'stm32h743zi'))
+    b = self.load(cfg, 'stm32h743nucleo')   # its ST-LINK from agentrc's board registry, flashed by openocd
+    self.assertEqual((b['flasher'], b['probe'], b['device'], b['entry']['args']),
+                     ('openocd', '004C00343137510F39383538', 'stm32h743zi',
+                      '-f interface/stlink.cfg -f target/stm32h7x.cfg'))
     self.assertEqual((b['kind'], b['port'], b['install'], b['app']),
-                     ('stlink', 'stm32h7', (0x08000000, 0x08020000), (0x08020000, 0x08200000)))
+                     ('stlink-openocd', 'stm32h7', (0x08000000, 0x08020000), (0x08020000, 0x08200000)))
+    self.assertEqual(ht.flasher_of(b), {'name': 'openocd', 'uid': '004C00343137510F39383538'})   # stlink.cfg's IDs
+    with mock.patch.dict(ht.OPENOCD_STLINK_CHIPS, clear=True), self.assertRaisesRegex(ht.Refused, 'no chip identity'):
+      ht.load_board(cfg, 'stm32h743nucleo')
+
+  def test_an_stm32h743zi_on_stlink_is_identified_by_its_device_id_and_nvm_size(self):
     # bench: STM32_Programmer_CLI on the rig's NUCLEO-H743ZI, "Device ID : 0x450", "NVM size : 2 MBytes"
     for dev, nvm, ok in (('0x450', '2 MBytes', True), ('0x450', '128 KBytes', False), ('0x450', '1 MBytes', False),
                          ('0x484', '2 MBytes', False)):
       with self.subTest(dev=dev, nvm=nvm):
-        self.assertEqual(ht.chip_reported(CUBE_CONNECT.format(dev=dev, nvm=nvm), b), ok)
+        self.assertEqual(ht.chip_reported(CUBE_CONNECT.format(dev=dev, nvm=nvm), {'device': 'stm32h743zi'}), ok)
 
 
 MAX_ENTRY = {'name': 'max32666fthr', 'uid': '0C81464124010B20FF0A08CC2C000000', 'probe': '000063728732',
@@ -6286,13 +6294,14 @@ class ProbeBusy(Tmp):
     stlink.write_text(json.dumps({'boards': [{'name': 'stm32h563_nucleo', 'uid': 'U', 'tinyuf2': {
       'device': 'stm32h563zi', 'reentry': 'retained-register'}, 'flasher': {'name': 'stlink', 'uid': '0023'}}]}))
     for what, board, want in (
-        ('jlink', self.load(roster(self.tmp)), {'name': 'jlink', 'uid': '1'}),
+        ('jlink', self.load(roster(self.tmp)), {'name': 'jlink', 'uid': '1', 'args': '-device LPC55S69_M33_0'}),
         ('stlink', self.load(stlink, 'stm32h563_nucleo'), {'name': 'stlink', 'uid': '0023'}),
         ('openocd', self.load(max_roster(self.tmp), 'max32666fthr'),
-         {'name': 'openocd', 'uid': 'E6614C311B597D32', 'vid_pid': '0x2e8a 0x000c'}),
+         {'name': 'openocd', 'uid': 'E6614C311B597D32', 'vid_pid': '0x2e8a 0x000c',
+          'args': '-f interface/cmsis-dap.cfg -f target/max32665.cfg', 'verify': True}),
         ('esptool', self.load(s3_roster(self.tmp), S3), {'name': 'esptool', 'uid': 'cp2102n'}),
         ('openocd_esp', ht.select_route(self.load(route_roster(self.tmp), S3), 'openocd_esp'),
-         {'name': 'openocd_esp', 'uid': ROUTE['flasher']['uid']})):
+         ROUTE['flasher'])):
       with self.subTest(what):
         users, seen = self.calls(board, [{'pid': 101, 'cmd': ['JLinkExe']}])
         self.assertEqual((users, seen), ([{'pid': 101, 'cmd': ['JLinkExe']}], [want]))
@@ -6412,6 +6421,64 @@ class Openocd(Tmp):
       with self.subTest(what), self.assertRaisesRegex(ht.StepFail, 'the openocd flash failed') as e:
         ht.judge_openocd_target(code, out, c, hexp)
       self.assertEqual(e.exception.evidence['beforeTarget'], before, what)
+
+
+# openocd 4c9931a through interface/stlink.cfg on ci.lan's NUCLEO-H743ZI (2026-12-10): its connect, and `program`'s probe
+STLINK_OOCD_CONNECT = ('Open On-Chip Debugger 0.12.0+dev-g4c9931a (2026-11-10-15:02)\nLicensed under GNU GPL v2\n'
+                       'adapter usb location: 11-1.7\n'
+                       'Warn : DEPRECATED: auto-selecting transport "swd (dapdirect)". Use \'transport select swd\' to '
+                       'suppress this message.\n'
+                       'Info : STLINK V3J17M11 (API v3) VID:PID 0483:3754\nInfo : Target voltage: 3.284712\n'
+                       'Info : SWD DPIDR 0x6ba02477\nInfo : [stm32h7x.cpu0] Cortex-M7 r1p1 processor detected\n')
+# no ST-LINK of the serial, from the source (stlink_usb.c, libusb_helper.c): not provoked on the rig, whose other
+# ST-LINKs a serial search would open
+STLINK_OOCD_NO_PROBE = ('Open On-Chip Debugger 0.12.0+dev-g4c9931a (2026-11-10-15:02)\n'
+                        'Info : No device matches the serial string\nError: open failed\n')
+
+
+def stlink_oocd_program(device='STM32H74x/75x', size='2048k'):
+  return (STLINK_OOCD_CONNECT + f'** Programming Started **\nInfo : Device: {device}\n'
+          f'Info : flash size probed value {size}\nInfo : STM32H7 flash has dual banks\n'
+          'Info : Bank (0) size is 1024 kb, base address is 0x08000000\n'
+          'Warn : Adding extra erase range, 0x080073a0 .. 0x0801ffff\n** Programming Finished **\n'
+          '** Resetting Target **\nshutdown command invoked\n')
+
+
+class StlinkOpenocd(Tmp):
+  def setUp(self):
+    super().setUp()
+    cfg = self.tmp / 'h743.json'
+    cfg.write_text(json.dumps({'boards': [{'name': 'stm32h743nucleo', 'uid': 'U', 'probe': '004C00343137510F39383538',
+                                           'tinyuf2': {'device': 'stm32h743zi'}}]}))
+    board = self.load(cfg, 'stm32h743nucleo')
+    self.bat = ht.BATTERIES[board['kind']](board, board_facts(board), self.tmp)
+
+  def test_the_flash_must_probe_the_rosters_chip(self):
+    cmd, hexp = 'openocd ... -c "program /b/tinyuf2.hex reset exit"', '/b/tinyuf2.hex'
+    self.assertIsInstance(self.bat, ht.StlinkOpenocdBattery)
+    self.assertEqual(self.bat.judge_program(0, stlink_oocd_program(), cmd, hexp),
+                     {'flashDownload': '** Programming Finished **'})
+    for what, out in (('another part', stlink_oocd_program(device='STM32H72x/73x')),
+                      ('another size', stlink_oocd_program(size='1024k')),
+                      ('no probe line', stlink_oocd_program().replace('Info : Device: STM32H74x/75x\n', ''))):
+      with self.subTest(what), self.assertRaisesRegex(ht.StepFail, "did not probe the roster's stm32h743zi") as e:
+        self.bat.judge_program(0, out, cmd, hexp)
+      self.assertFalse(e.exception.evidence['beforeTarget'])
+
+  def test_the_busy_check_tells_agentrc_the_probe_is_an_stlink(self):
+    seen = []
+    with mock.patch.object(ht.provider(), 'probe_users', lambda fl: seen.append(fl) or []):
+      self.assertEqual(ht.probe_busy(self.bat.b), [])
+    self.assertEqual(seen, [{'name': 'openocd', 'uid': '004C00343137510F39383538',
+                             'args': '-f interface/stlink.cfg -f target/stm32h7x.cfg'}])
+    # its rule for an ST-LINK: any STM32_Programmer_CLI may use the probe, looked up under ST's vendor ID
+    self.assertTrue(ht.provider()._on_stlink(seen[0]))
+    self.assertEqual(ht.provider()._usb_filters(seen[0]), [{'vid': '0483'}])
+
+  def test_no_stlink_of_the_serial_ends_before_the_target(self):
+    self.assertTrue(self.bat.probe.failure(STLINK_OOCD_NO_PROBE)['beforeTarget'])
+    self.assertFalse(self.bat.probe.failure(STLINK_OOCD_CONNECT + 'Error: open failed\n')['beforeTarget'])
+    self.assertFalse(self.bat.probe.failure(OOCD_NO_PROBE)['beforeTarget'])   # CMSIS-DAP's, not an ST-LINK's
 
 
 class OpenocdBatteryRun(Tmp):
