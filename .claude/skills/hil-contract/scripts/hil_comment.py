@@ -170,6 +170,10 @@ def render(summary, selection, meta, views='upload'):
   boards = None if selection is None else selection.get('boards') or []
   if boards is None:
     lines += ['_Selection unavailable._', '']
+  elif fork:   # the fork's own claim of what its change reaches
+    lines += [f'_The fork\'s run selected {len(boards)} board{"s" if len(boards) != 1 else ""}._', '']
+    if not boards:
+      return finish(lines + uncovered(selection))
   elif not boards:
     lines += ['_No affected boards on this rig; no HIL run for this push._', ''] + uncovered(selection)
     return finish(lines)
@@ -200,9 +204,20 @@ def read_json(path, key):
   return doc if isinstance(doc, dict) and isinstance(doc.get(key), list) else None
 
 
+def read_selection(path):
+  """The select job's selection, or None when it is missing or, a fork's being untrusted, not of its shape."""
+  sel = read_json(path, 'boards')
+  if sel is None:
+    return None
+  items = sel.get('uncovered', [])
+  ok = all(isinstance(b, str) for b in sel['boards']) and isinstance(items, list) and \
+      all(isinstance(u, dict) and isinstance(u.get('target'), str) and isinstance(u.get('reason'), str) for u in items)
+  return sel if ok else None
+
+
 def fork_plan(selection, roster):
   """`selection` is untrusted: only names this roster has reach the rig job."""
-  named = (read_json(selection, 'boards') or {}).get('boards') or []
+  named = (read_selection(selection) or {}).get('boards') or []
   boards = hil_ci.split(roster, [b for b in hil_ci.roster_boards(roster) if b in named])[0]
   with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as f:
     f.write(f'boards={" ".join(boards)}\n')
@@ -242,7 +257,7 @@ def main(argv=None):
       views = f.read().strip()
   except (OSError, UnicodeError):
     views = None
-  body = render(read_json(args.summary, 'boards'), read_json(args.selection, 'boards'), meta, views)
+  body = render(read_json(args.summary, 'boards'), read_selection(args.selection), meta, views)
   with open(args.out, 'w', encoding='utf-8') as out:
     out.write(body)
   return 0

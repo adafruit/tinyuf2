@@ -15,6 +15,8 @@ ABS32 = {(EM_ARM, SHT_REL): 2, (EM_RISCV, SHT_RELA): 1}   # R_ARM_ABS32, R_RISCV
 ARCH = {EM_ARM: 'arm', EM_RISCV: 'riscv'}   # the machines hil_test.fixture builds an image for
 # the double-tap register widths each battery writes: the WCH battery's BKP data registers are 16-bit (CH32V407RM 4.3.1)
 DBL_TAP_SIZES = {'arm': (32,), 'riscv': (16,)}
+# policy, far past any roster board's: the battery waits the one out holding the board, and builds an image as long as the other
+MAX_DBL_TAP_DELAY_MS, MAX_VECTORS = 5000, 1024
 STACK = 0x1000   # the fixture's initial SP is ram + STACK (hil_test.fixture)
 # the CMSIS startups' vector table, aliases included, and the Microchip DFP startups' exception_table
 VECTOR_NAMES = ('__isr_vector', '__Vectors', 'g_pfnVectors', 'exception_table')
@@ -277,6 +279,8 @@ def _read(root, limits):
            'family': word(vals, 'hil_family', 'BOARD_UF2_FAMILY_ID'),
            'ram': ram(blinky, root / 'apps/blinky/blinky.elf.map'),
            'dblTapDelayMs': word(vals, 'hil_dbl_tap_delay', 'TINYUF2_DBL_TAP_DELAY')}
+  if facts['dblTapDelayMs'] > MAX_DBL_TAP_DELAY_MS:
+    raise Refused(f'TINYUF2_DBL_TAP_DELAY is {facts["dblTapDelayMs"]} ms, over {MAX_DBL_TAP_DELAY_MS}')
   check_descriptor(boot, elf_base, img, facts)
   app_base, _ = blinky.image()
   entry = blinky.vector_table()[0] if arch == 'arm' else blinky.symbol('_start')['value']
@@ -332,6 +336,8 @@ def vectors(vals, boot):
     count = size // 4
   if count < 16 or size is not None and count * 4 > size:
     raise Refused(f'{boot.path}: {count} vectors do not fit its {size}-byte vector table')
+  if count > MAX_VECTORS:
+    raise Refused(f'{boot.path}: {count} vectors, over {MAX_VECTORS}')
   return count
 
 

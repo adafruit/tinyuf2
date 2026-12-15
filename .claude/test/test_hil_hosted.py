@@ -421,9 +421,10 @@ class Hosted(unittest.TestCase):
     def row(**over):
       return lambda rec: rec['boards'][0].update(over)
     cases = {
-      'changed': (None, {'build/tinyuf2.bin': b'other'}, 'not exactly'),
+      'changed': (None, {'build/tinyuf2.bin': b'other'}, 'does not hash as recorded'),
       'missing': (None, {'build/tinyuf2.bin': None}, 'tinyuf2.bin'),
-      'not hashed': (lambda rec: rec['boards'][0]['sha256'].pop('sdkconfig'), None, 'not exactly'),
+      'not hashed': (lambda rec: rec['boards'][0]['sha256'].pop('sdkconfig'), None, 'stopped on'),
+      'a hash of none': (lambda rec: rec['boards'][0]['sha256'].update(sdkconfig=None), None, 'not exactly'),
       'no hashes': (row(sha256=[]), None, 'stopped on'),
       'another build dir': (row(buildDir='../x'), None, 'build dir'),
       'another flasher': (lambda rec: rec['boards'][0]['flash']['flasher'].update(uid='other'), None, 'not bound'),

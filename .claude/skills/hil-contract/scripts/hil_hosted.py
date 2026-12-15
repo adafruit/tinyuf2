@@ -147,12 +147,14 @@ def inventory(artifact):
   return found
 
 
-def read_fork(artifact, rel, limit):
-  fork = ht.load_agentrc(FORK_FIRMWARE, 'agentrc_hil_fork_firmware', ('read_file', 'Refused'), "fork's firmware reader")
+def from_fork(call, src, *args, **kw):
+  """fork_firmware.py's `call` on the fork's dir `src`."""
+  fork = ht.load_agentrc(FORK_FIRMWARE, 'agentrc_hil_fork_firmware', ('read_file', 'admit_files', 'Refused'),
+                         "fork's firmware reader")
   try:
-    return fork.read_file(artifact, rel, limit)
+    return getattr(fork, call)(src, *args, **kw)
   except fork.Refused as e:
-    raise ht.Refused(f'{artifact}: {e}')
+    raise ht.Refused(f'{src}: {e}')
 
 
 def check_images(record, b, out):
@@ -161,9 +163,7 @@ def check_images(record, b, out):
   with tempfile.TemporaryDirectory(dir=out) as work:
     ht.pin_records(record)
     try:
-      ht.record_row(record, b, firmware_only=True)
-      facts = ht.record_facts(record, b, Path(work))
-      ht.apply_layout(b, facts)
+      facts = ht.board_layout(record, b, Path(work), firmware_only=True)
       ht.admit_record(record, b, facts, Path(work))
       if b['kind'] != 'esp':
         ht.fixture(facts, b'')
@@ -177,7 +177,7 @@ def admit(artifact, board, roster, out, firmware_only=False):
   artifact = Path(artifact)
   b = ht.select_route(ht.load_board(cb.ROOT / roster, board), None)
   try:
-    prov = json.loads(read_fork(artifact, PROVENANCE, MAX_TEXT) if firmware_only else
+    prov = json.loads(from_fork('read_file', artifact, PROVENANCE, MAX_TEXT) if firmware_only else
                       (artifact / PROVENANCE).read_text())
   except (OSError, ValueError, RecursionError) as e:
     raise ht.Refused(f'{artifact}: no readable {PROVENANCE}: {e}')
@@ -190,12 +190,13 @@ def admit(artifact, board, roster, out, firmware_only=False):
   if prov['roster'] != here and not firmware_only:
     raise ht.Refused(f'{artifact}: built against roster {prov["roster"]}, not this checkout\'s {here}')
   name = record_name(board)
-  files = {name: read_fork(artifact, name, MAX_TEXT)} if firmware_only else inventory(artifact)
+  files = {name: from_fork('read_file', artifact, name, MAX_TEXT)} if firmware_only else inventory(artifact)
   if name not in files:
     raise ht.Refused(f'{artifact}: no {name}')
   out.mkdir(parents=True, exist_ok=True)
   record, incoming = out / name, out / f'{name}.incoming'   # the bytes checked are the bytes admitted
   incoming.write_bytes(files.pop(name))
+  staged = tempfile.TemporaryDirectory(dir=out)   # a fork's checked files
   try:
     # the runner's own admission: identity, clean, IDF image, board, backend, agentrc
     _, row, root, be = ht.record_row(incoming, b, firmware_only)
@@ -203,18 +204,19 @@ def admit(artifact, board, roster, out, firmware_only=False):
       raise ht.Refused(f'{incoming}: build dir {row["buildDir"]}, not {build_dir(board)}')
     if be == 'cmake':
       check_toolchain(incoming, row)
-    recorded = row.get('sha256')
+    recorded, source = row.get('sha256'), artifact / BUILD
     if firmware_only:
-      names = ht.consumed_files(b, row)
-      recorded = {rel: recorded.get(rel) for rel in names}
-      files = {f'{BUILD}/{rel}': read_fork(artifact, f'{BUILD}/{rel}', MAX_FIRMWARE) for rel in names}
+      recorded = {rel: recorded[rel] for rel in ht.consumed_files(b, row)}
+      from_fork('admit_files', source, staged.name, recorded, max_file=MAX_FIRMWARE)
+      source = Path(staged.name)
+      files = {f'{BUILD}/{rel}': (source / rel).read_bytes() for rel in recorded}
     built = {rel[len(BUILD) + 1:]: data for rel, data in files.items() if rel.startswith(f'{BUILD}/')}
     # inventory paths are normalised, so a record hashing a path outside its build dir never matches
     if set(files) != {f'{BUILD}/{rel}' for rel in built} or \
        {rel: sha256(data) for rel, data in built.items()} != recorded:
       raise ht.Refused(f'{incoming}: the artifact\'s files are not exactly the ones its record hashes')
     # bound to this roster's flasher, checked on the artifact's copy before the build dir is replaced
-    ht.admit_flash(incoming, row, artifact / BUILD, b)
+    ht.admit_flash(incoming, row, source, b)
     if firmware_only and 'flash_args' in built:
       why = ht.provider().flash_args_layout_problem(built['flash_args'].decode(), cb.FLASH['esptool'][1])
       if why:
@@ -230,6 +232,7 @@ def admit(artifact, board, roster, out, firmware_only=False):
         (root / rel).write_bytes(data)
     os.replace(incoming, record)
   finally:
+    staged.cleanup()
     incoming.unlink(missing_ok=True)
   (out / f'{board}.{PROVENANCE}').write_text(json.dumps(prov, indent=1) + '\n')
   if firmware_only:

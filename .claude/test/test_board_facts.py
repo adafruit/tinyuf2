@@ -168,6 +168,13 @@ class Read(unittest.TestCase):
       'pid': 0x0057, 'boardId': 'STM32F407-Discovery-revD', 'family': 0x57755a57, 'vectors': 98, 'ram': RAM,
       'dblTapDelayMs': 500, 'dblTapSize': 32, 'dblTapReg': 0x2000fffc, 'dblTapMagic': 0xf01669ef, 'flashCache': 0x1000})
 
+  def test_facts_that_would_hold_the_board_or_bloat_the_fixture_refuse(self):
+    self.b.facts.update(words(dbl_tap_delay=bf.MAX_DBL_TAP_DELAY_MS + 1))
+    self.refused('TINYUF2_DBL_TAP_DELAY is 5001 ms, over 5000')
+    self.b.facts.update(words(dbl_tap_delay=500, vectors=bf.MAX_VECTORS + 1))
+    self.b.vectors = b'\0' * 4 * (bf.MAX_VECTORS + 1)
+    self.refused('1025 vectors, over 1024')
+
   def test_a_riscv_build_gives_its_facts_without_a_vector_count(self):
     facts = bf.read(self.b.riscv().write(), (BOOT, BOOT + 0x100000))
     self.assertEqual((facts['arch'], facts['dblTapSize'], facts['dblTapMagic'], facts['appStart']),

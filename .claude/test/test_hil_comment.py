@@ -222,12 +222,23 @@ class Render(unittest.TestCase):
     self.assertIn('Not exercised on the rig, changed by this pull request: `test/hil/ci.json`, '
                   '`.github/workflows/hil.yml`.', text)
     self.assertIn('could not be read', hc.render(None, selection(), dict(meta, changed=None)))
+    self.assertIn("_The fork's run selected 0 boards._", hc.render(None, selection(0, full=True), meta))
+    self.assertIn("_The fork's run selected 2 boards._", hc.render(None, selection(2, full=True), meta))
+
+  def test_a_selection_not_of_its_shape_is_unavailable(self):
+    with tempfile.TemporaryDirectory() as d:
+      path = Path(d) / 's.json'
+      for over, ok in (({}, True), ({'uncovered': 3}, False), ({'uncovered': ['x']}, False),
+                       ({'uncovered': [{'target': 'x'}]}, False), ({'boards': [['x']]}, False)):
+        with self.subTest(over=over):
+          path.write_text(json.dumps({**selection(), **over}))
+          self.assertEqual(hc.read_selection(path) is not None, ok)
 
   def test_only_commissioned_boards_of_this_roster_reach_a_forks_rig_job(self):
     with tempfile.TemporaryDirectory() as d:
       sel, out = Path(d) / 's.json', Path(d) / 'out'
-      for boards, want in ((['stm32f407disco', 'mine; id', '$(id)', 'x\nboards=y', 3, ['imxrt1064_evk'], 'max32666fthr'],
-                            'stm32f407disco'), ('stm32f407disco', ''), (None, '')):
+      for boards, want in ((['stm32f407disco', 'mine; id', '$(id)', 'x\nboards=y', 'max32666fthr'],
+                            'stm32f407disco'), (['stm32f407disco', 3], ''), ('stm32f407disco', ''), (None, '')):
         with self.subTest(boards=boards), mock.patch.dict(os.environ, {'GITHUB_OUTPUT': str(out)}), \
              contextlib.redirect_stdout(io.StringIO()):
           out.unlink(missing_ok=True)

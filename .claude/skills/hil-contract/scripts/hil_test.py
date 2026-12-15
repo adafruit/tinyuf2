@@ -121,6 +121,7 @@ STLINK_DONE = {'-halt': 'Core halted', '-run': 'Core run', '-rst': 'Software res
                '-u': 'Data read successfully', '#Delay': 'The system go to sleep for'}
 CMAKE_RECORD_FILES = ('_bin/tinyuf2.bin', '_bin/apps/blinky.uf2')   # besides the flash's inputs
 UPDATE_UF2 = '_bin/apps/update-tinyuf2.uf2'
+FACTS_INPUTS = (*cb.FACTS_FILES, CMAKE_RECORD_FILES[0], '_bin/tinyuf2.hex')   # board_facts.read's
 FLASH_SCRIPT = 'tinyuf2.jlink'   # the J-Link flash target's own command file: the provider writes its own
 # ports whose update-tinyuf2.uf2 is the bootloader BIN itself, written in place (ports/mimxrt10xx/CMakeLists.txt); the
 # sector board_flash.c erases and programs is its _flash_cache's size (flashCache); every other port's is a self_update app
@@ -329,11 +330,10 @@ def record_facts(record_path, board, workdir):
   if board.get('kind') == 'esp':
     return esp_source_facts(board)
   _, row, root, _ = record_row(record_path, board)
-  rels = (*cb.FACTS_FILES, CMAKE_RECORD_FILES[0], '_bin/tinyuf2.hex')
-  if not all(r in row.get('sha256', {}) for r in rels):
+  if not all(r in row.get('sha256', {}) for r in FACTS_INPUTS):
     raise Refused(f'{record_path}: no board facts in the record (rebuild it: check_build.py --board {board["name"]} '
                   f'--shared --hil-config <roster>)')
-  copied(root, rels, row, workdir / 'facts')
+  copied(root, FACTS_INPUTS, row, workdir / 'facts')
   try:
     return bf.read(workdir / 'facts', FLASH_LIMITS[board['device']])
   except (bf.Refused, OSError) as e:
@@ -378,6 +378,16 @@ def apply_layout(board, facts):
     raise Refused(f'{board["name"]}: flash [{base:#x}, {end:#x}) with app start {start:#x} leaves the '
                   f'{board["device"]} flash [{floor:#x}, {ceiling:#x}) or is out of order')
   board.update(install=(base, start), app=(start, end))
+
+
+def board_layout(record_path, board, workdir, firmware_only=False):
+  """The board's facts, its layout applied. A fork's record (`firmware_only`) is admitted as one here, for every later
+  read of it (pin_records)."""
+  if firmware_only:
+    record_row(record_path, board, firmware_only=True)
+  facts = record_facts(record_path, board, workdir)
+  apply_layout(board, facts)
+  return facts
 
 
 # ------------------------------------------------------------------ images
@@ -2111,7 +2121,7 @@ def consumed_files(board, row):
     return (*cb.FLASH['esptool'][1], *esp.RECORD_FILES)
   inputs = [i for i in cb.FLASH[board['flasher']][1] if i != FLASH_SCRIPT]
   update = (UPDATE_UF2,) if UPDATE_UF2 in row['sha256'] else ()
-  return (*inputs, *cb.FACTS_FILES, *CMAKE_RECORD_FILES, '_bin/tinyuf2.hex', *update)
+  return (*inputs, *FACTS_INPUTS, *CMAKE_RECORD_FILES, *update)
 
 
 def recorded(root, rels, row):
@@ -3839,10 +3849,7 @@ def main(argv=None):
     run_dir.mkdir(parents=True)
     board = select_route(load_board(args.config, args.board), args.route, run=args.cmd == 'run')
     pin_records(args.build_record, getattr(args, 'update_record', None))
-    if getattr(args, 'firmware_only', False):
-      record_row(args.build_record, board, firmware_only=True)
-    facts = record_facts(args.build_record, board, run_dir)
-    apply_layout(board, facts)
+    facts = board_layout(args.build_record, board, run_dir, getattr(args, 'firmware_only', False))
     helper = load_helper()
     provider()
     if args.cmd == 'run':
