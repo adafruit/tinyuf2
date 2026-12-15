@@ -866,6 +866,7 @@ class Workflow(unittest.TestCase):
     firmware, and the report reads the summary of that job's own run."""
     flows = ROOT / '.github' / 'workflows'
     hil, comment = (flows / 'hil.yml').read_text(), (flows / 'hil_comment.yml').read_text()
+    self.assertNotIn('actions/download-artifact@v', comment)   # pinned by commit: the file's header says why
     rig = workflow_job('hil-run')
     self.assertIn('github.event.pull_request.head.repo.full_name == github.repository', rig[:rig.index('runs-on:')])
     self.assertEqual((hil.count('self-hosted'), comment.count('self-hosted')), (1, 1))

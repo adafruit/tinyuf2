@@ -3,6 +3,7 @@ name: HIL Comment
 # The rig job and the sticky report of a fork's pull request (.claude/skills/hil-contract/SKILL.md, CI). Both run from
 # the default branch: on the rig only its code runs, over the firmware the fork's HIL run built. Every artifact of that
 # run is data, never executed. hil.yml runs and reports a pull request from this repository itself.
+# download-artifact: before v7 a crafted zip entry (a/../../x) is written outside `path`, over this checkout.
 on:
   workflow_run:
     workflows: [HIL]
@@ -53,7 +54,7 @@ jobs:
 
       - name: Download the selection
         continue-on-error: true
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: hil-selection
           path: ${{ runner.temp }}/selection
@@ -111,7 +112,7 @@ jobs:
 
       - name: Fetch the fork's builds
         continue-on-error: true
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: hil-build-*
           merge-multiple: true
@@ -179,7 +180,7 @@ jobs:
 
       - name: Download the selection
         continue-on-error: true
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: hil-selection
           path: ${{ runner.temp }}/selection
@@ -190,7 +191,7 @@ jobs:
       - name: Download the records, reports and logs
         if: env.RIG_ATTEMPT != ''
         continue-on-error: true
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: hil-run-${{ env.RIG_ATTEMPT }}
           path: ${{ runner.temp }}/hil-out
