@@ -319,7 +319,8 @@ void board_flash_init(void) {
 }
 
 uint32_t board_flash_size(void) {
-  return BOARD_FLASH_SIZE;
+  // CURRENT.UF2 starts at the application and excludes the bootloader.
+  return (uint32_t) __flash_app_size;
 }
 
 void board_flash_read(uint32_t addr, void* buffer, uint32_t len) {
