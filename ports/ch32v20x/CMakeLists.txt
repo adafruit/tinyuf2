@@ -14,6 +14,9 @@ add_executable(tinyuf2
   ${TOP}/lib/tinyusb/src/portable/st/stm32_fsdev/fsdev_common.c
   ${TOP}/lib/tinyusb/src/portable/wch/dcd_ch32_usbfs.c
   )
+if (DEFINED LD_FLASH_BOOT_SIZE)
+  target_link_options(tinyuf2 PUBLIC "LINKER:--defsym=__flash_boot_size=${LD_FLASH_BOOT_SIZE}")
+endif ()
 target_link_options(tinyuf2 PUBLIC
   "LINKER:--defsym=__flash_size=${LD_FLASH_SIZE}"
   "LINKER:--defsym=__ram_size=${LD_RAM_SIZE}"

@@ -31,9 +31,9 @@ not drive the target SWD/JTAG signals.
 | Clock | 96 MHz internal oscillator |
 | RAM | 10 KB |
 | Total flash | 224 KB |
-| Bootloader reservation | First 24 KB |
-| Application start address | `0x6000` |
-| Available application flash | 200 KB |
+| Bootloader reservation | First 16 KiB |
+| Application start address | `0x4000` |
+| Available application flash | 208 KiB |
 | UF2 family ID | `0x699b62ec` |
 | Bootloader USB VID:PID | `239A:0189` |
 
@@ -42,11 +42,11 @@ application linked at address zero will not work with this bootloader.
 Timing-sensitive NeoPixel code must stay in the first 32 KB of flash,
 below `0x8000`.
 
-To convert a binary already linked for `0x6000`, run from the TinyUF2
+To convert a binary already linked for `0x4000`, run from the TinyUF2
 repository root, then copy `app.uf2` to **DAPBOOT**:
 
 ```sh
-python lib/uf2/utils/uf2conv.py -c -f 0x699b62ec -b 0x6000 -o app.uf2 app.bin
+python lib/uf2/utils/uf2conv.py -c -f 0x699b62ec -b 0x4000 -o app.uf2 app.bin
 ```
 
 ## Building TinyUF2
