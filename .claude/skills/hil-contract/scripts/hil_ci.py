@@ -5,8 +5,9 @@ here from `--hosted` (hil_hosted.py; the rig builds nothing), every run kept, a 
 the job.
 
   hil_ci.py --board B [B ...] --roster test/hil/ci.json --out DIR --hosted DIR [--lock-wait S]
-            [--fail-at STEP]
+            [--fail-at STEP] [--firmware-only]
 
+`--firmware-only`: the builds are a fork's (SKILL.md Build, Fork), each admitted in a process of its own.
 `--out` is this run's directory under a state directory kept across runs (`<state>/<run id>`): the build
 record, each board's run directory (`hil_test.py run --run-root`: its report, hil.log and output) and the
 `<board>.started` / `<board>.done` markers go there; the battery touches `.started` once it holds the board
@@ -44,6 +45,7 @@ import hil_run_report as run_report  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[4]
 HIL_TEST = Path(__file__).resolve().with_name('hil_test.py')
+HIL_HOSTED = HIL_TEST.with_name('hil_hosted.py')
 # agentrc-relative: the report core, loaded only once the bootstrap took agentrc's identity
 REPORT_CORE = 'skills/hil/scripts/hil_report_core.py'
 REPORT_NOTICE = 'skills/hil/scripts/hil_report_notice.py'   # the unavailable notice, loadable when the core is not
@@ -52,6 +54,7 @@ UNPREPARED = 'report not prepared'
 UPLOAD_VIEWS = 'upload-views'
 STEPS = ('install', 'dfu', 'copy', 'app-ran', 'reenter', 'recopy', 'cleanup')   # hil_test.py --fail-at
 LOCK_WAIT = 600
+FORK_ADMIT_TIMEOUT = 300   # seconds; hil_hosted.py limits its own CPU time below it
 PRUNE_DAYS = 30
 
 
@@ -113,12 +116,34 @@ def prune(state, keep, days=PRUNE_DAYS):
       shutil.rmtree(d, ignore_errors=True)
 
 
-def hosted_record(board, roster, out, hosted):
-  """The board's record, admitted from its hosted build under `hosted` (hil_hosted.py admit): (record, ok, why)."""
-  import hil_hosted   # here only: it loads the runner, which hil_remote.py's clients never import
+def unbuilt(board, hosted):
+  return f'no hosted build of {board} under {hosted}: its build failed or never reached the rig'
+
+
+def fork_record(board, roster, out, hosted):
+  """hosted_record for a fork's build: the admission parses its files in a child, which a hostile one can only end."""
   record = out / f'{board}.build.json'
   if not (hosted / board).is_dir():
-    return record, False, f'no hosted build of {board} under {hosted}: its build failed or never reached the rig'
+    return record, False, unbuilt(board, hosted)
+  cmd = [sys.executable, HIL_HOSTED, 'admit', '--firmware-only', '--artifact', hosted / board, '--board', board,
+         '--roster', roster, '--out', out]
+  why = 'no result'
+  try:
+    r = subprocess.run([str(c) for c in cmd], cwd=ROOT, capture_output=True, text=True, timeout=FORK_ADMIT_TIMEOUT)
+    why = f'exit {r.returncode}'
+    got = json.loads(r.stdout.splitlines()[-1])
+    ok, why = r.returncode == 0 and got['pass'] is True, got.get('error') or why
+  except (subprocess.TimeoutExpired, OSError, ValueError, LookupError, TypeError) as e:
+    ok, why = False, f'the admission ended without a result ({why}, {type(e).__name__})'
+  return record, ok, '' if ok else f"fork's build refused: {why}"[:400]
+
+
+def hosted_record(board, roster, out, hosted):
+  """The board's record, admitted from its hosted build under `hosted` (hil_hosted.py admit): (record, ok, why)."""
+  record = out / f'{board}.build.json'
+  if not (hosted / board).is_dir():
+    return record, False, unbuilt(board, hosted)
+  import hil_hosted   # here only: it loads the runner, which hil_remote.py's clients never import
   try:
     return hil_hosted.admit(hosted / board, board, roster, out), True, ''
   except (hil_hosted.ht.Refused, hil_hosted.cb.Fail, OSError) as e:
@@ -149,7 +174,8 @@ def launch(cmd, where):
   return report, code if code == report.get('exitCode') else None
 
 
-def battery(board, roster, record, where, lock_wait, fail_at=None, ci_state_root=None, done=None, started=None):
+def battery(board, roster, record, where, lock_wait, fail_at=None, ci_state_root=None, done=None, started=None,
+            firmware_only=False):
   """One `hil_test.py run` with its run directory under `where`, `ci_state_root` a remote driver's (its
   --ci-state-root), `done` and `started` CI's markers (its --done-marker, --started-marker). Returns launch()'s (report
   or None, exit)."""
@@ -164,6 +190,8 @@ def battery(board, roster, record, where, lock_wait, fail_at=None, ci_state_root
     cmd += ['--started-marker', started]
   if fail_at:
     cmd += ['--fail-at', fail_at]
+  if firmware_only:
+    cmd.append('--firmware-only')
   return launch(cmd + [roster], where)
 
 
@@ -221,7 +249,7 @@ def withhold(where, why, usable):
   return unsafe
 
 
-def run_board(board, roster, out, state, lock_wait, hosted, fail_at=None, markers=True):
+def run_board(board, roster, out, state, lock_wait, hosted, fail_at=None, markers=True, firmware_only=False):
   """One board's row: CI's markers under `state`, the record admitted from `hosted` (the directory of hosted builds,
   one <board> each), the battery, its verdict and its prepared report pair. `markers` false is a remote driver's:
   `state` is CI's state directory, read, never written, and checked again by the runner under its lock
@@ -237,14 +265,15 @@ def run_board(board, roster, out, state, lock_wait, hosted, fail_at=None, marker
             'detail': f'run {", ".join(earlier)} under {state} started a battery on {board} and never finished: '
                       'recover the board, then remove its marker'}
   t0 = time.monotonic()
-  record, ok, why = hosted_record(board, roster, out, hosted)
+  record, ok, why = (fork_record if firmware_only else hosted_record)(board, roster, out, hosted)
   build_s = round(time.monotonic() - t0)
   if not ok:
     return {'board': board, 'phase': 'build', 'verdict': 'not-run', 'detail': why, 'buildS': build_s}
   done, started = (out / f'{board}.done', out / f'{board}.started') if markers else (None, None)
   wait = lock_wait() if callable(lock_wait) else lock_wait
   t0 = time.monotonic()
-  report, code = battery(board, roster, record, out / board, wait, fail_at, None if markers else state, done, started)
+  report, code = battery(board, roster, record, out / board, wait, fail_at, None if markers else state, done, started,
+                         firmware_only)
   run_s = round(time.monotonic() - t0)
   v, detail = run_report.verdict(code, report, board)
   if done is not None and v == 'blocker':   # the battery's own touch stands only where this verdict agrees
@@ -299,6 +328,7 @@ def main(argv=None):
   ap.add_argument('--fail-at', choices=STEPS, help='acceptance only (SKILL.md Execution): passed to every battery')
   ap.add_argument('--hosted', type=Path, required=True,
                   help="the hosted builds' directory (hil_hosted.py build), one <board> each")
+  ap.add_argument('--firmware-only', action='store_true', help="the builds are a fork's: their images alone, as data")
   args = ap.parse_args(argv)
   boards = sorted(set(args.board))
   unknown = sorted(set(boards) - set(roster_boards(args.roster)))
@@ -309,7 +339,8 @@ def main(argv=None):
   state = args.out.parent
   prune(state, keep=args.out)
   t0 = time.monotonic()
-  rows = [run_board(b, args.roster, args.out, state, args.lock_wait, args.hosted, args.fail_at) for b in boards]
+  rows = [run_board(b, args.roster, args.out, state, args.lock_wait, args.hosted, args.fail_at,
+                    firmware_only=args.firmware_only) for b in boards]
   elapsed = round(time.monotonic() - t0)
   text = summary(rows, args.roster)
   sys.stdout.write(text)

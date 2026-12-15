@@ -377,6 +377,90 @@ class Hosted(unittest.TestCase):
     self.assertIn(f'line {hh.LOG_TAIL + 4}', tail)
     self.assertNotIn('line 0', tail)
 
+  def fork(self, artifact, board=BOARD):
+    """A fork's admission, its images' checks (real builds only) stood in for: (record, the checks' calls)."""
+    with mock.patch.object(hh, 'check_images') as checks:
+      return hh.admit(artifact, board, str(self.roster), self.out, firmware_only=True), checks
+
+  def fork_refused(self, pattern, artifact, board=BOARD):
+    with self.assertRaisesRegex(ht.Refused, pattern):
+      self.fork(artifact, board)
+
+  FLASH_ARGS = b'--flash-mode dio --flash-size 16MB\n0x0 bootloader/bootloader.bin\n'
+
+  def fork_build(self, board=BOARD):
+    """A build of another commit, agentrc and roster, with a link and a script beside its files."""
+    rec = self.idf_tree(board) if board == BOARD else self.cmake_tree(board)
+    if board == BOARD:
+      (cb.BUILD_DIR / f'cmake-build-{board}' / 'flash_args').write_bytes(self.FLASH_ARGS)
+      rec['boards'][0]['sha256']['flash_args'] = hh.sha256(self.FLASH_ARGS)
+    rec['input'].update(head='0' * 40, dirty=True, deps={'lib/x': '1' * 40})
+    rec['agentrc'] = {'commit': '0' * 40}
+    artifact = self.build(board, rec)
+    prov = json.loads((artifact / hh.PROVENANCE).read_text())
+    prov['roster']['sha256'] = '0' * 64
+    (artifact / hh.PROVENANCE).write_text(json.dumps(prov))
+    (artifact / 'build' / 'run.py').write_text('x')
+    (artifact / 'link').symlink_to('/etc/passwd')
+    hh.shutil.rmtree(cb.BUILD_DIR / f'cmake-build-{board}')
+    return artifact
+
+  def test_a_forks_build_is_admitted_by_the_files_the_battery_reads_alone(self):
+    for board, names in ((BOARD, {*cb.FLASH['esptool'][1], *ht.esp.RECORD_FILES}),
+                         ('imxrt1064_evk', {'tinyuf2.hex', *cb.FACTS_FILES, *ht.CMAKE_RECORD_FILES, '_bin/tinyuf2.hex'})):
+      with self.subTest(board):
+        artifact = self.fork_build(board)
+        self.refused('', artifact, board)   # never as this repository's own
+        record, checks = self.fork(artifact, board)
+        checks.assert_called_once()
+        self.assertEqual(record.read_bytes(), (artifact / hh.record_name(board)).read_bytes())
+        root = cb.BUILD_DIR / f'cmake-build-{board}'
+        self.assertEqual({p.relative_to(root).as_posix() for p in root.rglob('*') if p.is_file()}, names)
+
+  def test_a_forks_build_that_is_not_its_records_or_not_this_boards_refuses(self):
+    def row(**over):
+      return lambda rec: rec['boards'][0].update(over)
+    cases = {
+      'changed': (None, {'build/tinyuf2.bin': b'other'}, 'not exactly'),
+      'missing': (None, {'build/tinyuf2.bin': None}, 'tinyuf2.bin'),
+      'not hashed': (lambda rec: rec['boards'][0]['sha256'].pop('sdkconfig'), None, 'not exactly'),
+      'no hashes': (row(sha256=[]), None, 'stopped on'),
+      'another build dir': (row(buildDir='../x'), None, 'build dir'),
+      'another flasher': (lambda rec: rec['boards'][0]['flash']['flasher'].update(uid='other'), None, 'not bound'),
+      'another board': (row(board=OTHER), None, 'not a passing'),
+      'another IDF': (lambda rec: rec['idf'].update(image='mine'), None, 'takes CI\'s'),
+      'an option of its own': (lambda rec: rec['boards'][0]['sha256'].update(flash_args=hh.sha256(b'--encrypt\n')),
+                               {'build/flash_args': b'--encrypt\n'}, 'flash_args'),
+    }
+    for what, (record, files, err) in cases.items():
+      with self.subTest(what):
+        hh.shutil.rmtree(self.hosted, ignore_errors=True)
+        artifact = self.fork_build()
+        self.forge(artifact, record, files)
+        self.fork_refused(err, artifact)
+        self.assertFalse((cb.BUILD_DIR / f'cmake-build-{BOARD}').exists())
+    artifact = self.hosted / BOARD
+    self.fork_refused('built for', artifact, OTHER)
+    target = artifact / 'build' / 'sdkconfig'
+    target.unlink()
+    target.symlink_to('/etc/passwd')
+    self.fork_refused('link', artifact)
+    with mock.patch.object(hh, 'MAX_TEXT', 10):
+      self.fork_refused('over the 10 bytes', artifact)
+
+  def test_a_forks_admission_is_limited_before_it_reads_anything(self):
+    order = mock.Mock()
+    order.admit.return_value = self.out / 'r.json'
+    args = ['admit', '--artifact', 'a', '--board', BOARD, '--roster', 'r', '--out', str(self.out)]
+    with mock.patch.object(hh.resource, 'setrlimit', order.limit), mock.patch.object(hh, 'admit', order.admit), \
+         contextlib.redirect_stdout(io.StringIO()):
+      self.assertEqual(hh.main([*args, '--firmware-only']), 0)
+      self.assertEqual([c[0] for c in order.mock_calls], ['limit', 'limit', 'admit'])
+      self.assertTrue(order.admit.call_args.args[-1])
+      order.reset_mock()
+      hh.main(args)
+      self.assertEqual([c[0] for c in order.mock_calls], ['admit'])
+
   def test_the_cli_prints_json_and_exits_2_on_a_refusal(self):
     with mock.patch.object(sys, 'stdout') as out:
       self.assertEqual(hh.main(['admit', '--artifact', str(self.hosted / BOARD), '--board', BOARD, '--roster',

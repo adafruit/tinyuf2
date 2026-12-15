@@ -4,14 +4,19 @@
 rendered as Markdown. The workflow checks freshness and posts it with agentrc's gh_pr_comment.py.
 
   hil_comment.py render --summary PATH --selection PATH --views PATH --roster NAME --head SHA --tested SHA
-                        --run-url URL --run-id N --attempt N --out FILE
+                        --run-url URL --run-id N --attempt N --out FILE [--fork-build-url URL [--changed PATH]]
+  hil_comment.py fork-plan --selection PATH --roster PATH
 
+`--fork-build-url`: the PR is a fork's, built by the run at URL and tested by run N with this checkout's harness, the
+commit `--tested`; `--changed` lists the PR's files, one per line. `fork-plan` writes `boards=`, the commissioned
+boards of this roster that a fork's selection names, to $GITHUB_OUTPUT.
 A missing or unreadable `--summary` or `--selection` renders as such, never as a pass or as no affected boards.
 Stdlib only, it runs on a hosted runner, with gh_pr_comment.py's artifact read and text handling from the agentrc
 the bootstrap selects (agentrc.py).
 """
 import argparse
 import functools
+import os
 import sys
 from pathlib import Path
 
@@ -27,6 +32,8 @@ cell = run_report.cell   # report text kept on one Markdown line and out of the 
 KINDS = (('passed', '✅'), ('failed', '❌'), ('blocked', '⛔'), ('not run', '⚪'))
 LEGEND = "✅ passed · ❌ failed · blank not run · — not in this board's run · run time includes lock wait and blinky"
 GH_PR_COMMENT = 'skills/hil/scripts/gh_pr_comment.py'
+# the default branch's, whatever a fork's PR changes in them
+HARNESS = ('.claude/skills/hil-contract/scripts/', '.claude/skills/build/scripts/', '.github/workflows/hil', 'test/hil/')
 
 
 @functools.cache
@@ -137,12 +144,29 @@ def uncovered(selection):
   return ['Not covered on this rig:', *(f'- {literal(u["target"])}: {literal(u["reason"])}' for u in items), '']
 
 
+def fork_note(harness, changed):
+  """What a fork's report says of the harness: whose it was, and the PR's changes to it, which did not run (`changed`
+  None: not known)."""
+  text = f'From a fork: its firmware, tested with the default branch\'s harness (`{harness[:7]}`).'
+  own = [f for f in changed or () if f.startswith(HARNESS)]
+  if changed is None:
+    text += ' ⚠️ Whether this pull request changes that harness could not be read.'
+  elif own:
+    more = f' and {len(own) - 5} more' if len(own) > 5 else ''
+    text += f' ⚠️ Not exercised on the rig, changed by this pull request: {", ".join(map(literal, own[:5]))}{more}.'
+  return [text, '']
+
+
 def render(summary, selection, meta, views='upload'):
   """The comment body. `summary` and `selection` are the parsed files or None; `meta` is {roster, head, tested,
-  runUrl, runId, attempt}."""
+  runUrl, runId, attempt}, for a fork's PR also {forkBuildUrl, changed}."""
+  fork = meta.get('forkBuildUrl')
+  built = f'[build]({fork})' if fork else f'tested `{meta["tested"][:7]}`'
   lines = [TITLE, '', f'### {meta["roster"]} (ci.lan)', '',
-           f'_PR head `{meta["head"][:7]}` · tested `{meta["tested"][:7]}` · '
+           f'_PR head `{meta["head"][:7]}` · {built} · '
            f'[run {meta["runId"]}, attempt {meta["attempt"]}]({meta["runUrl"]})_', '']
+  if fork:
+    lines += fork_note(meta['tested'], meta['changed'])
   boards = None if selection is None else selection.get('boards') or []
   if boards is None:
     lines += ['_Selection unavailable._', '']
@@ -176,6 +200,16 @@ def read_json(path, key):
   return doc if isinstance(doc, dict) and isinstance(doc.get(key), list) else None
 
 
+def fork_plan(selection, roster):
+  """`selection` is untrusted: only names this roster has reach the rig job."""
+  named = (read_json(selection, 'boards') or {}).get('boards') or []
+  boards = hil_ci.split(roster, [b for b in hil_ci.roster_boards(roster) if b in named])[0]
+  with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as f:
+    f.write(f'boards={" ".join(boards)}\n')
+  print('boards:', ' '.join(boards) or 'none')
+  return 0
+
+
 def main(argv=None):
   ap = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
   sub = ap.add_subparsers(dest='cmd', required=True)
@@ -190,9 +224,19 @@ def main(argv=None):
   r.add_argument('--run-id', required=True)
   r.add_argument('--attempt', required=True)
   r.add_argument('--out', required=True)
+  r.add_argument('--fork-build-url', help="a fork's PR: the run that built it")
+  r.add_argument('--changed', type=Path, help="the fork PR's files, one per line")
+  p = sub.add_parser('fork-plan', help="the rig job's boards for a fork's PR")
+  p.add_argument('--selection', required=True)
+  p.add_argument('--roster', required=True, help='checkout-relative')
   args = ap.parse_args(argv)
+  if args.cmd == 'fork-plan':
+    return fork_plan(args.selection, args.roster)
   meta = {'roster': args.roster, 'head': args.head, 'tested': args.tested,
           'runUrl': args.run_url, 'runId': args.run_id, 'attempt': args.attempt}
+  if args.fork_build_url:
+    meta.update(forkBuildUrl=args.fork_build_url,
+                changed=args.changed.read_text(encoding='utf-8').splitlines() if args.changed else None)
   try:
     with open(args.views, encoding='utf-8') as f:
       views = f.read().strip()

@@ -3,6 +3,7 @@
 # The HIL workflow's sticky PR comment: the body hil_comment.py renders from summary.json and the selection, and the
 # workflow's fresh and post steps run as the runner runs them over a stand-in for agentrc's gh_pr_comment.py, whose own
 # tests cover what it decides.
+import contextlib
 import io
 import json
 import os
@@ -210,6 +211,29 @@ class Render(unittest.TestCase):
                   '(native fail, shared run rules blocker: `report corrupt: <img src=x> **y**`; report withheld)\n', body)
     self.assertIn('(upload-views: `<script>`)', body)
     self.assertIn('- `` ports/`x` ``: `<b>none</b>`\n', body)
+
+  def test_a_forks_report_names_the_harness_and_what_of_it_did_not_run(self):
+    meta = dict(META, forkBuildUrl='https://x/runs/9', changed=['src/a.c'])
+    text = hc.render({'boards': [row('b')]}, selection(), meta)
+    self.assertIn('· [build](https://x/runs/9) · [run ', text)
+    self.assertIn(f'tested with the default branch\'s harness (`{META["tested"][:7]}`).', text)
+    self.assertNotIn('Not exercised', text)
+    text = hc.render(None, selection(), dict(meta, changed=['test/hil/ci.json', 'src/a.c', '.github/workflows/hil.yml']))
+    self.assertIn('Not exercised on the rig, changed by this pull request: `test/hil/ci.json`, '
+                  '`.github/workflows/hil.yml`.', text)
+    self.assertIn('could not be read', hc.render(None, selection(), dict(meta, changed=None)))
+
+  def test_only_commissioned_boards_of_this_roster_reach_a_forks_rig_job(self):
+    with tempfile.TemporaryDirectory() as d:
+      sel, out = Path(d) / 's.json', Path(d) / 'out'
+      for boards, want in ((['stm32f407disco', 'mine; id', '$(id)', 'x\nboards=y', 3, ['imxrt1064_evk'], 'max32666fthr'],
+                            'stm32f407disco'), ('stm32f407disco', ''), (None, '')):
+        with self.subTest(boards=boards), mock.patch.dict(os.environ, {'GITHUB_OUTPUT': str(out)}), \
+             contextlib.redirect_stdout(io.StringIO()):
+          out.unlink(missing_ok=True)
+          sel.write_text(json.dumps({'boards': boards}))
+          self.assertEqual(hc.main(['fork-plan', '--selection', str(sel), '--roster', 'test/hil/ci.json']), 0)
+          self.assertEqual(out.read_text(), f'boards={want}\n')
 
   def test_durations(self):
     for s, want in ((None, '—'), (0, '0s'), (49, '49s'), (60, '1m'), (270, '4m30s'), (1200, '20m'), (3600, '1h'),

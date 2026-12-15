@@ -5,9 +5,10 @@ run-name: "${{ github.event.pull_request && format('HIL PR #{0}', github.event.p
 # The battery on the ci.lan rig (.claude/skills/hil-contract/SKILL.md, roster test/hil/ci.json) for the commissioned
 # boards a pull request's change reaches, each built by its own hosted runner leg (cmake with CI's compiler for its
 # port, or an Espressif board in CI's ESP-IDF image) and admitted on the rig against its record and roster
-# (hil_hosted.py): the rig has no toolchain and builds nothing. A pull request from a fork never reaches the rig. A
-# dispatch runs named boards, with fail_at and hosted_fault for the contract's acceptance only, and also builds a
-# named board pending commissioning, whose artifact commissioning admits by hand.
+# (hil_hosted.py): the rig has no toolchain and builds nothing. A fork's pull request is only built here:
+# hil_comment.yml tests its firmware with the default branch's harness and posts its report. A dispatch runs named
+# boards, with fail_at and hosted_fault for the contract's acceptance only, and also builds a named board pending
+# commissioning, whose artifact commissioning admits by hand.
 on:
   pull_request:
   workflow_dispatch:
@@ -26,7 +27,7 @@ on:
 
 # never cancelled: a battery killed mid-run leaves the board for recovery, so a newer push waits its turn
 concurrency:
-  group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: false
 
 permissions:
@@ -35,7 +36,6 @@ permissions:
 jobs:
   select:
     runs-on: ubuntu-latest
-    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
     outputs:
       boards: ${{ steps.select.outputs.boards }}
       matrix: ${{ steps.select.outputs.matrix }}
@@ -172,7 +172,9 @@ jobs:
   # a board without a build artifact, or whose artifact admission refuses, is not-run with its reason
   hil-run:
     needs: [select, hil-build]
-    if: ${{ !cancelled() && needs.select.result == 'success' && needs.select.outputs.boards != '' }}
+    if: >-
+      ${{ !cancelled() && needs.select.result == 'success' && needs.select.outputs.boards != '' &&
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
     runs-on: [ self-hosted, Linux, X64, tinyuf2 ]
     # one board is a ~2 min battery; a locked board waits up to hil_ci.py's --lock-wait
     timeout-minutes: 45

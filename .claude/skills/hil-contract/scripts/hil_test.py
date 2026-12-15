@@ -121,6 +121,7 @@ STLINK_DONE = {'-halt': 'Core halted', '-run': 'Core run', '-rst': 'Software res
                '-u': 'Data read successfully', '#Delay': 'The system go to sleep for'}
 CMAKE_RECORD_FILES = ('_bin/tinyuf2.bin', '_bin/apps/blinky.uf2')   # besides the flash's inputs
 UPDATE_UF2 = '_bin/apps/update-tinyuf2.uf2'
+FLASH_SCRIPT = 'tinyuf2.jlink'   # the J-Link flash target's own command file: the provider writes its own
 # ports whose update-tinyuf2.uf2 is the bootloader BIN itself, written in place (ports/mimxrt10xx/CMakeLists.txt); the
 # sector board_flash.c erases and programs is its _flash_cache's size (flashCache); every other port's is a self_update app
 UPDATE_PORTS = {'mimxrt10xx'}
@@ -2032,19 +2033,20 @@ def pin_records(*paths):
   RECORDS.update(dict.fromkeys(os.path.abspath(p) for p in paths if p))
 
 
-def record_row(record_path, board):
+def record_row(record_path, board, firmware_only=False):
   """(record, its row of this board, build dir, backend) of a passing --shared build of this board on the checkout
-  now, clean, in the backend the HIL takes for it; a pinned record's first admission."""
+  now, clean, in the backend the HIL takes for it; a pinned record's first admission. `firmware_only`: a fork's build,
+  from another commit and agentrc than this checkout's, whose record then vouches for neither."""
   key = os.path.abspath(record_path)
   if RECORDS.get(key) is None:
-    admitted = read_record_row(record_path, board)
+    admitted = read_record_row(record_path, board, firmware_only)
     if key not in RECORDS:
       return admitted
     RECORDS[key] = admitted
   return RECORDS[key]
 
 
-def read_record_row(record_path, board):
+def read_record_row(record_path, board, firmware_only=False):
   try:
     rec = json.loads(Path(record_path).read_text())
   except (OSError, ValueError) as e:
@@ -2065,6 +2067,8 @@ def read_record_row(record_path, board):
     idf = rec.get('idf') or {}
     if idf.get('mode') != 'docker' or idf.get('image') != image:
       raise Refused(f'{record_path}: an IDF build from {idf.get("mode")} {idf.get("image")}; the HIL takes CI\'s {image} only')
+  if firmware_only:
+    return rec, row, cb.ROOT / row['buildDir'], want
   try:
     now = cb.identity({board['port']})
   except (cb.Fail, OSError) as e:
@@ -2098,7 +2102,16 @@ def admit_flash(record_path, row, root, board):
   if not bound:
     raise Refused(f'{record_path}: its flash target is not bound to this roster flasher {want} (rebuild it with '
                   f'check_build.py --board {board["name"]} ... --shared --hil-config <roster>)')
-  return {'root': root, 'binding': fl, 'sha256': recorded(root, inputs, row)}
+  return {'root': root, 'binding': fl, 'sha256': recorded(root, [i for i in inputs if i != FLASH_SCRIPT], row)}
+
+
+def consumed_files(board, row):
+  """The files of a record's build dir that the battery and its cleanup read."""
+  if board.get('kind') == 'esp':
+    return (*cb.FLASH['esptool'][1], *esp.RECORD_FILES)
+  inputs = [i for i in cb.FLASH[board['flasher']][1] if i != FLASH_SCRIPT]
+  update = (UPDATE_UF2,) if UPDATE_UF2 in row['sha256'] else ()
+  return (*inputs, *cb.FACTS_FILES, *CMAKE_RECORD_FILES, '_bin/tinyuf2.hex', *update)
 
 
 def recorded(root, rels, row):
@@ -3739,6 +3752,8 @@ def main(argv=None):
   r.add_argument('--fail-at', choices=(*STEPS['esp'], *STEPS['update'][2:], 'cleanup'),
                  help='acceptance only: fail this step, or the cleanup, to exercise cleanup and its logging')
   r.add_argument('--try-reentry', choices=REENTRY_METHODS, help="commissioning only, while the roster's reentry is unset")
+  r.add_argument('--firmware-only', action='store_true', help="a fork's build: its record need not be of this checkout's "
+                 'commit, dependencies or agentrc (SKILL.md Build, Fork)')
   r.add_argument('--update-record', help='the update battery in place of the app battery: the check_build --variant '
                  "record whose updater the board takes before the candidate's (SKILL.md Execution, Update)")
   r.add_argument('--lock-wait', type=int, default=0,
@@ -3824,6 +3839,8 @@ def main(argv=None):
     run_dir.mkdir(parents=True)
     board = select_route(load_board(args.config, args.board), args.route, run=args.cmd == 'run')
     pin_records(args.build_record, getattr(args, 'update_record', None))
+    if getattr(args, 'firmware_only', False):
+      record_row(args.build_record, board, firmware_only=True)
     facts = record_facts(args.build_record, board, run_dir)
     apply_layout(board, facts)
     helper = load_helper()

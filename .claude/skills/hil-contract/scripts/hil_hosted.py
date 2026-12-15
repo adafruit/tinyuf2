@@ -6,7 +6,7 @@ Hosted).
   hil_hosted.py image
   hil_hosted.py toolchain --board B
   hil_hosted.py build --board B --roster ROSTER --out DIR
-  hil_hosted.py admit --artifact DIR/B --board B --roster ROSTER --out DIR
+  hil_hosted.py admit --artifact DIR/B --board B --roster ROSTER --out DIR [--firmware-only]
 
 `build` runs check_build's HIL record -- an Espressif board's in CI's ESP-IDF image, any other's with cmake and
 the compiler on PATH that CI installs for its port (`toolchain`) -- and packs it as DIR/B: the record (`B.build.json`), every file
@@ -17,15 +17,21 @@ get_deps dependencies, clean, the board's backend, CI's pinned IDF image, the ag
 record names that pinned release as its compiler, and the artifact holds exactly the files that record
 hashes, with the same flash binding; it then places the files as the record's build dir and writes the record and
 provenance to --out. The last stdout line is JSON.
+
+`admit --firmware-only` takes a fork's build as data (SKILL.md Build, Fork): only the files the battery reads are opened,
+through agentrc's fork_firmware.py, its roster, commit, dependencies and agentrc are not compared, and every check the
+battery makes of the images runs here first, in this process, whose CPU time and memory are limited.
 """
 import argparse
 import hashlib
 import json
 import os
 import re
+import resource
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'build' / 'scripts'))
@@ -37,6 +43,10 @@ import hil_test as ht  # noqa: E402
 PROVENANCE = 'provenance.json'
 VERSION = 2
 BUILD = 'build'   # the record's build dir inside an artifact
+FORK_FIRMWARE = 'skills/hil/scripts/fork_firmware.py'
+MAX_TEXT = 1 << 20       # bytes of a fork's record or provenance, a few KiB in a real build
+MAX_FIRMWARE = 32 << 20  # bytes of each other file of a fork's, an ELF with debug info the largest, a few MiB
+FORK_LIMITS = ((resource.RLIMIT_CPU, 120), (resource.RLIMIT_AS, 4 << 30))   # seconds, bytes
 LOG_TAIL = 200    # lines of a failed build's log echoed to stderr: the hosted runner uploads nothing on a failure
 
 
@@ -137,12 +147,38 @@ def inventory(artifact):
   return found
 
 
-def admit(artifact, board, roster, out):
-  """The hosted artifact of `board` admitted as a record of this checkout: returns its record path in `out`."""
-  artifact = Path(artifact)
-  b = ht.load_board(cb.ROOT / roster, board)
+def read_fork(artifact, rel, limit):
+  fork = ht.load_agentrc(FORK_FIRMWARE, 'agentrc_hil_fork_firmware', ('read_file', 'Refused'), "fork's firmware reader")
   try:
-    prov = json.loads((artifact / PROVENANCE).read_text())
+    return fork.read_file(artifact, rel, limit)
+  except fork.Refused as e:
+    raise ht.Refused(f'{artifact}: {e}')
+
+
+def check_images(record, b, out):
+  """Every check the battery makes of a fork's images before it takes the board: what passes here neither stalls it nor
+  exhausts the rig there."""
+  with tempfile.TemporaryDirectory(dir=out) as work:
+    ht.pin_records(record)
+    try:
+      ht.record_row(record, b, firmware_only=True)
+      facts = ht.record_facts(record, b, Path(work))
+      ht.apply_layout(b, facts)
+      ht.admit_record(record, b, facts, Path(work))
+      if b['kind'] != 'esp':
+        ht.fixture(facts, b'')
+    finally:
+      ht.pin_records()
+
+
+def admit(artifact, board, roster, out, firmware_only=False):
+  """The hosted artifact of `board` admitted as a record of this checkout, or with `firmware_only` as a fork's firmware:
+  returns its record path in `out`."""
+  artifact = Path(artifact)
+  b = ht.select_route(ht.load_board(cb.ROOT / roster, board), None)
+  try:
+    prov = json.loads(read_fork(artifact, PROVENANCE, MAX_TEXT) if firmware_only else
+                      (artifact / PROVENANCE).read_text())
   except (OSError, ValueError, RecursionError) as e:
     raise ht.Refused(f'{artifact}: no readable {PROVENANCE}: {e}')
   if not isinstance(prov, dict) or set(prov) != {'version', 'board', 'roster'} or prov['version'] != VERSION or \
@@ -151,10 +187,10 @@ def admit(artifact, board, roster, out):
   if prov['board'] != board:
     raise ht.Refused(f'{artifact}: built for {prov["board"]}, not {board}')
   here = {'path': str(roster), 'sha256': sha256((cb.ROOT / roster).read_bytes())}
-  if prov['roster'] != here:
+  if prov['roster'] != here and not firmware_only:
     raise ht.Refused(f'{artifact}: built against roster {prov["roster"]}, not this checkout\'s {here}')
-  files = inventory(artifact)
   name = record_name(board)
+  files = {name: read_fork(artifact, name, MAX_TEXT)} if firmware_only else inventory(artifact)
   if name not in files:
     raise ht.Refused(f'{artifact}: no {name}')
   out.mkdir(parents=True, exist_ok=True)
@@ -162,19 +198,28 @@ def admit(artifact, board, roster, out):
   incoming.write_bytes(files.pop(name))
   try:
     # the runner's own admission: identity, clean, IDF image, board, backend, agentrc
-    _, row, root, be = ht.record_row(incoming, b)
+    _, row, root, be = ht.record_row(incoming, b, firmware_only)
     if row['buildDir'] != build_dir(board):   # the root replaced below is the record's: never another dir
       raise ht.Refused(f'{incoming}: build dir {row["buildDir"]}, not {build_dir(board)}')
     if be == 'cmake':
       check_toolchain(incoming, row)
+    recorded = row.get('sha256')
+    if firmware_only:
+      names = ht.consumed_files(b, row)
+      recorded = {rel: recorded.get(rel) for rel in names}
+      files = {f'{BUILD}/{rel}': read_fork(artifact, f'{BUILD}/{rel}', MAX_FIRMWARE) for rel in names}
     built = {rel[len(BUILD) + 1:]: data for rel, data in files.items() if rel.startswith(f'{BUILD}/')}
     # inventory paths are normalised, so a record hashing a path outside its build dir never matches
     if set(files) != {f'{BUILD}/{rel}' for rel in built} or \
-       {rel: sha256(data) for rel, data in built.items()} != row.get('sha256'):
+       {rel: sha256(data) for rel, data in built.items()} != recorded:
       raise ht.Refused(f'{incoming}: the artifact\'s files are not exactly the ones its record hashes')
     # bound to this roster's flasher, checked on the artifact's copy before the build dir is replaced
     ht.admit_flash(incoming, row, artifact / BUILD, b)
-  except (AttributeError, KeyError, TypeError, RecursionError) as e:   # these checks assume check_build's shape
+    if firmware_only and 'flash_args' in built:
+      why = ht.provider().flash_args_layout_problem(built['flash_args'].decode(), cb.FLASH['esptool'][1])
+      if why:
+        raise ht.Refused(f'{incoming}: {why}')
+  except (AttributeError, KeyError, TypeError, RecursionError, UnicodeError) as e:   # these checks assume check_build's shape
     raise ht.Refused(f'{incoming}: its checks stopped on {type(e).__name__}: {e} '
                      '(a record not of check_build\'s shape, or a checkout or tooling fault)')
   else:
@@ -186,7 +231,9 @@ def admit(artifact, board, roster, out):
     os.replace(incoming, record)
   finally:
     incoming.unlink(missing_ok=True)
-  shutil.copyfile(artifact / PROVENANCE, out / f'{board}.{PROVENANCE}')
+  (out / f'{board}.{PROVENANCE}').write_text(json.dumps(prov, indent=1) + '\n')
+  if firmware_only:
+    check_images(record, b, out)
   return record
 
 
@@ -203,6 +250,7 @@ def main(argv=None):
     p.add_argument('--out', required=True, type=Path)
     if name == 'admit':
       p.add_argument('--artifact', required=True, type=Path, help="the hosted build's <dir>/<board>")
+      p.add_argument('--firmware-only', action='store_true', help="a fork's build: its images alone, as data")
   args = ap.parse_args(argv)
   try:
     if args.cmd == 'image':
@@ -214,11 +262,14 @@ def main(argv=None):
     if args.cmd == 'build':
       print(json.dumps(build(args.board, args.roster, args.out)))
       return 0
-    record = admit(args.artifact, args.board, args.roster, args.out)
+    if args.firmware_only:
+      for what, limit in FORK_LIMITS:
+        resource.setrlimit(what, (limit, limit))
+    record = admit(args.artifact, args.board, args.roster, args.out, args.firmware_only)
     print(json.dumps({'pass': True, 'record': str(record)}))
     return 0
-  except (ht.Refused, cb.Fail, OSError) as e:
-    print(json.dumps({'pass': False, 'error': str(e)}))
+  except (ht.Refused, cb.Fail, OSError, MemoryError) as e:
+    print(json.dumps({'pass': False, 'error': str(e) or type(e).__name__}))
     return 2
 
 

@@ -783,6 +783,37 @@ class Roster(unittest.TestCase):
                      ([], ['max32666fthr'], ['max32666fthr']))
 
 
+class ForkRecord(unittest.TestCase):
+  def setUp(self):
+    t = tempfile.TemporaryDirectory()
+    self.addCleanup(t.cleanup)
+    self.out = Path(t.name)
+    (self.out / 'hosted' / 'b').mkdir(parents=True)
+
+  def admit(self, board='b', **run):
+    with mock.patch.object(hil_ci.subprocess, 'run', **run) as child:
+      return hil_ci.fork_record(board, 'r.json', self.out, self.out / 'hosted'), child
+
+  def test_the_childs_word_decides(self):
+    record = self.out / 'b.build.json'
+    for out, code, want in (('{"pass": true}\n', 0, (record, True, '')), ('{"pass": true}\n', 2, 'exit 2'),
+                            ('{"pass": false, "error": "no"}\n', 2, 'refused: no'), ('', -24, 'without a result (exit -24'),
+                            ('[]\n', 0, 'without a result'), ('x\n', 0, 'without a result')):
+      with self.subTest(out=out, code=code):
+        got, child = self.admit(return_value=mock.Mock(returncode=code, stdout=out))
+        self.assertIn('--firmware-only', child.call_args.args[0])
+        if isinstance(want, tuple):
+          self.assertEqual(got, want)
+        else:
+          self.assertEqual(got[:2], (record, False))
+          self.assertIn(want, got[2])
+    got, _ = self.admit(side_effect=subprocess.TimeoutExpired('x', 1))
+    self.assertIn('TimeoutExpired', got[2])
+    got, child = self.admit('c')
+    self.assertIn('no hosted build of c', got[2])
+    child.assert_not_called()
+
+
 class Workflow(unittest.TestCase):
   def test_each_board_builds_in_its_own_leg_that_replaces_its_earlier_artifact(self):
     """A leg per board, named for it, whose upload replaces an earlier attempt's artifact of its board; a leg that
@@ -825,11 +856,25 @@ class Workflow(unittest.TestCase):
     directory and admits each board from its own <board>/ there; a board with none is not-run."""
     rig = workflow_job('hil-run')
     self.assertIn('    needs: [select, hil-build]\n', rig)
-    self.assertIn("    if: ${{ !cancelled() && needs.select.result == 'success' && needs.select.outputs.boards != '' }}\n",
-                  rig)
+    self.assertIn("${{ !cancelled() && needs.select.result == 'success' && needs.select.outputs.boards != '' &&", rig)
     self.assertIn('          pattern: hil-build-*\n          merge-multiple: true\n          path: ${{ runner.temp }}/hil-build\n',
                   rig)
     self.assertIn('--out "$HIL_OUT" --hosted "$RUNNER_TEMP/hil-build"\n', rig)
+
+  def test_a_forks_code_never_gets_the_rig(self):
+    """hil.yml's rig job skips a fork's PR; the fork's rig job checks out only the default branch and takes the builds as
+    firmware, and the report reads the summary of that job's own run."""
+    flows = ROOT / '.github' / 'workflows'
+    hil, comment = (flows / 'hil.yml').read_text(), (flows / 'hil_comment.yml').read_text()
+    rig = workflow_job('hil-run')
+    self.assertIn('github.event.pull_request.head.repo.full_name == github.repository', rig[:rig.index('runs-on:')])
+    self.assertEqual((hil.count('self-hosted'), comment.count('self-hosted')), (1, 1))
+    job = comment[comment.index('\n  hil-run-fork:\n'):comment.index('\n  hil-comment:\n')]
+    self.assertIn('hil_ci.py --firmware-only', job)
+    self.assertNotIn('ref:', comment)
+    self.assertNotIn(': write', job)
+    report = comment[comment.index('- name: Download the records'):comment.index('- name: Render the report')]
+    self.assertNotIn('run-id', report)
 
   def test_a_build_fault_fails_only_its_board_in_its_attempt_before_building(self):
     m = re.search(r'- name: Build and pack the record\n(?:        .*\n)*?        run: \|\n((?:          .*\n)+)',
