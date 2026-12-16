@@ -3,6 +3,7 @@
 unverified until a real run on the rig (commissioning.md)."""
 import argparse
 import contextlib
+import ctypes
 import errno
 import fcntl
 import importlib.util
@@ -5532,7 +5533,7 @@ def no_confinement():
   with tempfile.TemporaryDirectory() as d:
     try:
       code, out = ht.spawn(['true'], Path(d, 'log'), 10, confine=(os.devnull, os.devnull))
-    except OSError as e:
+    except (ht.SpawnTimeout, OSError) as e:
       return str(e)
   return (out.strip() or f'exit {code}') if code else ''
 
@@ -5605,6 +5606,10 @@ class Confined(Tmp):
     self.assertEqual([seccomp_verdict(program, ht.PRLIMIT64, (pid, 0)) for pid in (0, 1 << 32, 7)], [allow, allow, deny])
     self.assertEqual([seccomp_verdict(program, ht.FCNTL, (3, cmd)) for cmd in (2, 4, 8, 15)], [allow, allow, deny, deny])
 
+  def test_a_confinement_probe_that_times_out_is_a_reason_to_skip(self):
+    with mock.patch.object(ht, 'spawn', side_effect=ht.SpawnTimeout('true timed out after 10s', '', [])):
+      self.assertEqual(no_confinement(), 'true timed out after 10s')
+
   def test_a_timeout_names_mcopy(self):
     with mock.patch.object(ht, 'confined', lambda cmd, *a: ['sleep', '30']), \
          self.assertRaisesRegex(ht.SpawnTimeout, '^mcopy timed out after 0.2s$') as e:
@@ -5658,7 +5663,8 @@ class Confined(Tmp):
     self.assertEqual((outside.read_text(), outside.stat().st_mode, victim.poll()), ('secret', mode, None))
     # unconfined the same tool does it all, so the refusals above are the confinement's
     code, out = ht.spawn(argv, self.log, 20)
-    self.assertEqual({k for k, v in json.loads(out).items() if v is not None}, {'privileges'}, out)
+    inherited = ctypes.CDLL(None).prctl(39, 0, 0, 0, 0) == 1   # PR_GET_NO_NEW_PRIVS, which a child keeps
+    self.assertEqual({k for k, v in json.loads(out).items() if v is not None}, set() if inherited else {'privileges'}, out)
 
   @unittest.skipIf(NO_CONFINEMENT, f'no confinement here: {NO_CONFINEMENT}')
   @unittest.skipUnless(shutil.which('mcopy') and shutil.which('mformat'), 'mtools is not installed')
