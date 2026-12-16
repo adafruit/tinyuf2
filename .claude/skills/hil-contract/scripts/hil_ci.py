@@ -59,6 +59,7 @@ LOCK_WAIT = 600
 FORK_ADMIT_TIMEOUT = 300   # seconds; hil_hosted.py limits its own CPU time below it
 FORK_ADMIT_LOG = 64 << 10   # bytes kept of its stderr, the last ones
 PRUNE_DAYS = 30
+ADMIT_WORK = 'admit-work-'   # prefix of hil_hosted.py's work directories in `--out`
 RUN_COPIES = ('facts', 'record')   # in a run directory: hil_test.py's copies of the build's files, its ELFs among them
 # never given a fork's firmware: the rig's other users boot these through the TinyUF2 a battery leaves and never rewrite
 # it (Adafruit_TinyUSB_Arduino, ArduinoCore-samd and tinyusb flash metro_m4_express from 0x4000 up)
@@ -152,6 +153,9 @@ def fork_record(board, roster, out, hosted):
     ok, why = r.returncode == 0 and got['pass'] is True, got.get('error') or why
   except (subprocess.TimeoutExpired, OSError, ValueError, LookupError, TypeError) as e:
     ok, why = False, f'the admission ended without a result ({why}, {type(e).__name__})'
+  finally:
+    for work in out.glob(f'{ADMIT_WORK}*'):   # a killed child's
+      shutil.rmtree(work, ignore_errors=True)
   kept = f' (stderr: {log.name})' if keep_tail(log, FORK_ADMIT_LOG) else ''
   return record, ok, '' if ok else f"fork's build refused{kept}: {why}"[:400]
 

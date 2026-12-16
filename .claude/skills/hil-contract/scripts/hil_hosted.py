@@ -38,6 +38,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'build' / 'scripts'
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.dont_write_bytecode = True   # as hil_test.py: nothing the runner imports writes into the checkout it binds
 import check_build as cb  # noqa: E402
+import hil_ci  # noqa: E402
 import hil_test as ht  # noqa: E402
 
 PROVENANCE = 'provenance.json'
@@ -160,7 +161,7 @@ def from_fork(call, src, *args, **kw):
 def check_images(record, b, out):
   """Every check the battery makes of a fork's images before it takes the board: what passes here neither stalls it nor
   exhausts the rig there."""
-  with tempfile.TemporaryDirectory(dir=out) as work:
+  with tempfile.TemporaryDirectory(prefix=hil_ci.ADMIT_WORK, dir=out) as work:
     ht.pin_records(record)
     try:
       facts = ht.board_layout(record, b, Path(work), firmware_only=True)
@@ -196,7 +197,7 @@ def admit(artifact, board, roster, out, firmware_only=False):
   out.mkdir(parents=True, exist_ok=True)
   record, incoming = out / name, out / f'{name}.incoming'   # the bytes checked are the bytes admitted
   incoming.write_bytes(files.pop(name))
-  staged = tempfile.TemporaryDirectory(dir=out)   # a fork's checked files
+  staged = tempfile.TemporaryDirectory(prefix=hil_ci.ADMIT_WORK, dir=out)   # a fork's checked files
   try:
     # the runner's own admission: identity, clean, IDF image, board, backend, agentrc
     _, row, root, be = ht.record_row(incoming, b, firmware_only)

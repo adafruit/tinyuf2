@@ -8,6 +8,8 @@ import io
 import json
 import os
 import re
+import signal
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -16,6 +18,7 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / '.claude' / 'skills' / 'hil-contract' / 'scripts'))
+import hil_ci  # noqa: E402
 import hil_hosted as hh  # noqa: E402
 import test_board_facts as tbf  # noqa: E402   its hand-built artifacts
 from test_hil_ci import workflow_job  # noqa: E402
@@ -470,6 +473,47 @@ class Hosted(unittest.TestCase):
         with self.assertRaisesRegex(ht.Refused, err):
           admit()
         self.assertEqual(ht.RECORDS, {})
+
+  def test_a_killed_admission_leaves_its_stderr_and_no_work_directory(self):
+    board = 'stm32h743nucleo'
+    mock.patch.object(ht, 'check_flasher').start()
+    mock.patch.object(ht.shutil, 'which', return_value='/usr/bin/mcopy').start()
+    self.fork_images(board)
+    self.out.mkdir()
+
+    def killed_after(module, name, when, left):
+      real = getattr(module, name)
+
+      def stage(*args, **kw):
+        result = real(*args, **kw)
+        if when(args):
+          os.write(2, b'late')
+          os.kill(os.getpid(), signal.SIGKILL)
+        return result
+
+      def child(cmd, stderr, **kw):
+        pid = os.fork()
+        if not pid:
+          try:
+            os.dup2(stderr.fileno(), 2)
+            setattr(module, name, stage)
+            hh.admit(self.hosted / board, board, str(self.roster), self.out, firmware_only=True)
+          finally:
+            os._exit(1)
+        code = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+        left.extend(p for d in self.out.iterdir() if d.is_dir() for p in d.rglob('*') if p.is_file())
+        return subprocess.CompletedProcess(cmd, code, '')
+      return child
+    for what, module, name, when in (('staging', hh, 'from_fork', lambda args: args[0] == 'admit_files'),
+                                     ('the image checks', ht, 'admit_record', lambda args: True)):
+      left = []
+      with self.subTest(what), mock.patch.object(hil_ci.subprocess, 'run', killed_after(module, name, when, left)):
+        _, ok, why = hil_ci.fork_record(board, str(self.roster), self.out, self.hosted)
+        self.assertFalse(ok)
+        self.assertIn('exit -9', why)
+        self.assertTrue(left)   # what the child could not remove
+        self.assertEqual([p for p in self.out.iterdir() if p.is_dir()], [])
+        self.assertEqual((self.out / f'{board}.admit-stderr.txt').read_text(), 'late')
 
   def test_a_forks_build_that_is_not_its_records_or_not_this_boards_refuses(self):
     def row(**over):
