@@ -89,8 +89,9 @@ jobs:
           python3 "$H"/hil_comment.py fork-plan --selection "$RUNNER_TEMP/selection/hil-selection.json" \
             --roster test/hil/ci.json
 
-      # by exact name, the newest of each: the fork names its artifacts, download-artifact logs those it takes, and the
-      # runner takes a ##[command] anywhere in a logged line. Here, since the farm's hosts are not provisioned with gh
+      # by exact name, the newest of each, none if its digest is malformed: the fork supplies both, download-artifact
+      # logs them, and the runner takes a ##[command] anywhere in a logged line. Here, since the farm's hosts are not
+      # provisioned with gh
       - name: The builds of those boards
         id: builds
         if: steps.boards.outputs.boards != ''
@@ -103,7 +104,9 @@ jobs:
           ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/artifacts?per_page=100" |
                   jq -rs '(env.BOARDS | split(" ") | map("hil-build-" + .)) as $names |
                           map(.artifacts[] | select(.name | IN($names[]))) |
-                          group_by(.name) | map(max_by(.id).id) | join(",")')
+                          group_by(.name) |
+                          map(max_by(.id) | select(.digest | strings | test("\\Asha256:[0-9a-f]{64}\\z")) | .id) |
+                          join(",")')
           echo "builds=$ids" >> "$GITHUB_OUTPUT"
 
   # hil.yml's hil-run with this branch's harness, roster and agentrc pin, and the fork's firmware alone

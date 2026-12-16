@@ -457,14 +457,20 @@ class Cli(unittest.TestCase):
         self.assertEqual(asked.read_text(), count + (f'api repos/o/r/pulls/{asks}\n' if asks else ''))
 
   def test_only_the_newest_build_of_each_planned_board_reaches_a_forks_rig_job(self):
-    """download-artifact logs each name it matches, and the runner takes a `##[command]` in it."""
+    """download-artifact logs the name and digest of each it takes, and the runner takes a `##[command]` in them."""
     gh = self.tmp / 'gh'
     gh.write_text('#!/bin/sh\n[ "$*" = "api --paginate repos/o/r/actions/runs/9/artifacts?per_page=100" ] || exit 1\n'
                   '[ -n "$PAGES" ] || exit 1\nprintf "%s" "$PAGES"\n')
     gh.chmod(0o755)
     hostile = [(7, 'hil-build-##[add-mask]1%0A'), (8, 'hil-build-a##[add-mask]1'), (9, 'hil-build-'), (10, 'a'),
                (11, 'hil-build-a b'), (12, 'hil-build-c'), (13, 'x-hil-build-a'), (14, 'hil-build-a\nbuilds=1')]
+    good, old = 'sha256:' + '0a' * 32, (1, 'hil-build-a')
+    bad = ('##[add-mask]1', f'{good}##[add-mask]1', f'##[add-mask]1{good}', f'{good}\n', f'x\n{good}', good[:-1],
+           good.upper(), '', None, 3)
     for what, boards, pages, want in (
+        *((f'newest digest {d!r}', 'a b', [[old, (3, 'hil-build-a', d), (2, 'hil-build-b')]], (0, 'builds=2\n'))
+          for d in bad),
+        ('an older malformed digest', 'a', [[(1, 'hil-build-a', bad[0]), (2, 'hil-build-a')]], (0, 'builds=2\n')),
         ('hostile names', 'a b', [[*hostile, (1, 'hil-build-a')], [(2, 'hil-build-b')]], (0, 'builds=1,2\n')),
         ('duplicates, over pages', 'a b', [[(3, 'hil-build-a'), (5, 'hil-build-a')], [(4, 'hil-build-a')]],
          (0, 'builds=5\n')),
@@ -472,7 +478,8 @@ class Cli(unittest.TestCase):
         ('no artifact', 'a b', [[]], (0, 'builds=\n')),
         ('no answer', 'a b', [], (1, ''))):
       with self.subTest(what):
-        doc = ''.join(json.dumps({'total_count': 9, 'artifacts': [{'id': i, 'name': n} for i, n in page]})
+        doc = ''.join(json.dumps({'total_count': 9, 'artifacts': [
+          {'id': i, 'name': n, 'digest': d[0] if d else good} for i, n, *d in page]})
                       for page in pages)
         self.assertEqual(self.step('The builds of those boards', 'hil_comment.yml', RUN_ID='9', BOARDS=boards,
                                    PAGES=doc, PATH=f'{self.tmp}:{os.environ["PATH"]}'), (*want, ''))
