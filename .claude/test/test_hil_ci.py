@@ -802,6 +802,24 @@ class Stubbed(unittest.TestCase):
     with self.assertRaises(SystemExit), mock.patch.object(sys, 'stderr', io.StringIO()):
       hil_ci.main(['--roster', 'ci.json', '--out', str(self.out), '--board', BOARD])   # the rig never builds
 
+  def test_relative_directories_are_the_callers_for_the_admission_child_too(self):
+    (self.tmp / 'hil_hosted.py').write_text(textwrap.dedent('''
+      import json, sys
+      from pathlib import Path
+      artifact, out = (Path(sys.argv[sys.argv.index(a) + 1]) for a in ('--artifact', '--out'))
+      ok = artifact.is_dir() and out.is_dir()
+      if ok:
+        (out / f'{artifact.name}.build.json').write_text('{}')
+      print(json.dumps({'pass': ok, 'error': f'{artifact}: no such artifact'}))
+    '''))
+    caller = self.tmp / 'caller'
+    (caller / 'hosted' / BOARD).mkdir(parents=True)
+    with mock.patch.object(hil_ci, 'HIL_HOSTED', self.tmp / 'hil_hosted.py'), contextlib.chdir(caller):
+      code = self.main('--board', BOARD, '--firmware-only', '--hosted', 'hosted', out=Path('state/run-1'),
+                       battery={'row': {'ran': True, 'pass': True, 'cleanup': {'pass': True, 'state': 'blinky copied'}}})
+    row, = self.rows(caller / 'state' / 'run-1')
+    self.assertEqual((code, row['verdict'], row['run']), (0, 'pass', str(caller / 'state' / 'run-1' / BOARD)), row)
+
   def test_the_plan_runs_commissioned_boards_each_from_a_hosted_build(self):
     self.roster.write_text(json.dumps({'boards': [
       {'name': 'jlink_ok', 'tinyuf2': {'reentry': 'retained-register'}}, {'name': 'esp_ok', 'tinyuf2': {'reentry': 'dfu-detach'}},

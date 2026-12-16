@@ -405,6 +405,7 @@ def main(argv=None):
                   help="the hosted builds' directory (hil_hosted.py build), one <board> each")
   ap.add_argument('--firmware-only', action='store_true', help="the builds are a fork's: their images alone, as data")
   args = ap.parse_args(argv)
+  args.out, args.hosted = args.out.resolve(), args.hosted.resolve()   # its children run in ROOT
   boards = sorted(set(args.board))
   unknown = sorted(set(boards) - set(roster_boards(args.roster)))
   if unknown:
