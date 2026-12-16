@@ -56,6 +56,7 @@ UPLOAD_VIEWS = 'upload-views'
 STEPS = ('install', 'dfu', 'copy', 'app-ran', 'reenter', 'recopy', 'cleanup')   # hil_test.py --fail-at
 LOCK_WAIT = 600
 FORK_ADMIT_TIMEOUT = 300   # seconds; hil_hosted.py limits its own CPU time below it
+FORK_ADMIT_LOG = 64 << 10   # bytes kept of its stderr, the last ones
 PRUNE_DAYS = 30
 # never given a fork's firmware: the rig's other users boot these through the TinyUF2 a battery leaves and never rewrite
 # it (Adafruit_TinyUSB_Arduino, ArduinoCore-samd and tinyusb flash metro_m4_express from 0x4000 up)
@@ -125,21 +126,43 @@ def unbuilt(board, hosted):
 
 
 def fork_record(board, roster, out, hosted):
-  """hosted_record for a fork's build: the admission parses its files in a child, which a hostile one can only end."""
+  """hosted_record for a fork's build: the admission parses its files in a child, which a hostile one can only end. The
+  child's stderr may hold the fork's text: the uploaded `<board>.admit-stderr.txt` keeps it, never this job's log."""
   record = out / f'{board}.build.json'
   if not (hosted / board).is_dir():
     return record, False, unbuilt(board, hosted)
   cmd = [sys.executable, HIL_HOSTED, 'admit', '--firmware-only', '--artifact', hosted / board, '--board', board,
          '--roster', roster, '--out', out]
-  why = 'no result'
+  why, log = 'no result', out / f'{board}.admit-stderr.txt'
   try:
-    r = subprocess.run([str(c) for c in cmd], cwd=ROOT, capture_output=True, text=True, timeout=FORK_ADMIT_TIMEOUT)
+    with open(log, 'w') as err:
+      r = subprocess.run([str(c) for c in cmd], cwd=ROOT, stdout=subprocess.PIPE, stderr=err, text=True,
+                         timeout=FORK_ADMIT_TIMEOUT)
     why = f'exit {r.returncode}'
     got = json.loads(r.stdout.splitlines()[-1])
     ok, why = r.returncode == 0 and got['pass'] is True, got.get('error') or why
   except (subprocess.TimeoutExpired, OSError, ValueError, LookupError, TypeError) as e:
     ok, why = False, f'the admission ended without a result ({why}, {type(e).__name__})'
-  return record, ok, '' if ok else f"fork's build refused: {why}"[:400]
+  kept = f' (stderr: {log.name})' if keep_tail(log, FORK_ADMIT_LOG) else ''
+  return record, ok, '' if ok else f"fork's build refused{kept}: {why}"[:400]
+
+
+def keep_tail(path, limit):
+  """`path` cut to its last `limit` bytes, or removed when empty: whether it is kept."""
+  try:
+    with open(path, 'rb+') as f:
+      size = f.seek(0, os.SEEK_END)
+      if size > limit:
+        f.seek(size - limit)
+        tail = f.read(limit)
+        f.seek(0)
+        f.write(tail)
+        f.truncate()
+    if not size:
+      path.unlink()
+    return size > 0
+  except OSError:
+    return False
 
 
 def hosted_record(board, roster, out, hosted):
@@ -305,9 +328,10 @@ def run_board(board, roster, out, state, lock_wait, hosted, fail_at=None, marker
 def summary(rows, roster):
   """The rows as a table: the native verdict, which decides the exit, and the shared run rules' verdict where it
   differs or the report could not be prepared. Details are shown as code spans: a fork's record reaches them. agentrc's
-  literal() is not used, since this is written without a usable agentrc too."""
+  literal() is not used, since this is written without a usable agentrc too. The job's stdout gets it as well, where the
+  runner takes `##[command]` anywhere in a line as a workflow command."""
   def cell(text):
-    text = ' '.join(text.replace('|', '/').replace('`', "'").split())
+    text = ' '.join(text.replace('|', '/').replace('`', "'").split()).replace('##[', '## [')
     return text and f'`{text}`'
 
   def shared(r):

@@ -495,7 +495,9 @@ class Stubbed(unittest.TestCase):
   def test_no_text_of_a_forks_record_renders_in_the_summary(self):
     for detail, shown in (('![x](https://e.invalid/p.svg) [l](https://e.invalid) a|b\n<img src=x>',
                            '`![x](https://e.invalid/p.svg) [l](https://e.invalid) a/b <img src=x>`'),
-                          ('`` ![x](y) `', "`'' ![x](y) '`")):   # no backtick of its own closes the span
+                          ('`` ![x](y) `', "`'' ![x](y) '`"),   # no backtick of its own closes the span
+                          # the runner reads this command anywhere in a line of the job's stdout
+                          ('x ##[error]y ###[add-mask]z', '`x ## [error]y ### [add-mask]z`')):
       with self.subTest(detail):
         r = {'board': BOARD, 'verdict': 'not-run', 'detail': detail, 'sharedVerdict': 'blocker', 'sharedDetail': 'a`b'}
         self.assertEqual(hil_ci.summary([r], 'ci.json').splitlines()[-1],
@@ -832,6 +834,19 @@ class ForkRecord(unittest.TestCase):
     got, child = self.admit('c')
     self.assertIn('no hosted build of c', got[2])
     child.assert_not_called()
+
+  def test_the_childs_stderr_is_kept_bounded_in_the_upload_and_never_printed(self):
+    log = self.out / 'b.admit-stderr.txt'
+    crash = "import sys; sys.stderr.write('x' * 5000 + '##[error]boom'); sys.exit(1)"
+    run = subprocess.run
+    for what, code, kept in (('a crash', crash, 'x' * 87 + '##[error]boom'), ('silent', 'import sys; sys.exit(1)', None)):
+      with self.subTest(what), mock.patch.object(hil_ci, 'FORK_ADMIT_LOG', 100), \
+           contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
+        (_, ok, why), _ = self.admit(side_effect=lambda cmd, **kw: run([sys.executable, '-c', code], **kw))
+        self.assertFalse(ok)
+        self.assertEqual(log.read_text() if log.exists() else None, kept)
+        self.assertEqual('(stderr: b.admit-stderr.txt)' in why, kept is not None, why)
+        self.assertEqual((out.getvalue(), err.getvalue(), 'boom' in why), ('', '', False))
 
 
 class Workflow(unittest.TestCase):
