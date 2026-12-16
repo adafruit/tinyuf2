@@ -28,7 +28,6 @@ jobs:
       pull-requests: read
     outputs:
       number: ${{ steps.resolve.outputs.number }}
-      by-title: ${{ steps.resolve.outputs.by-title }}
       selection: ${{ steps.artifacts.outputs.selection }}
       boards: ${{ steps.boards.outputs.boards }}
       builds: ${{ steps.builds.outputs.builds }}
@@ -50,7 +49,7 @@ jobs:
           HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
           HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
           TITLE: ${{ github.event.workflow_run.display_title }}
-        shell: bash   # -o pipefail: a failed lookup must not read as no PR, or as an unshared head
+        shell: bash   # -o pipefail: a failed lookup must not read as no PR
         run: |
           pr=$(gh api --paginate -X GET "repos/$GITHUB_REPOSITORY/pulls" -f state=all -f per_page=100 \
                  -f head="${HEAD_REPO%%/*}:$HEAD_BRANCH" |
@@ -59,7 +58,7 @@ jobs:
                          unique_by(.number) | (length > 1) as $shared |
                          map(select(.state == "open" and
                                     (($shared | not) or env.TITLE == "HIL PR #\(.number)")) | .number) |
-                         "number=\(.[0] // "")", "by-title=\(if $shared then true else "" end)"')
+                         "number=\(.[0] // "")"')
           echo "$pr" >> "$GITHUB_OUTPUT"
 
       # the newest of each name, none if its digest is malformed: the fork supplies both, download-artifact logs them,
@@ -203,7 +202,6 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       PR: ${{ needs.plan.outputs.number }}
-      BY_TITLE: ${{ needs.plan.outputs.by-title }}
       RUN_ID: ${{ github.event.workflow_run.id }}
       RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
       RUN_URL: ${{ github.event.workflow_run.html_url }}
@@ -253,13 +251,24 @@ jobs:
             --run-id "$GITHUB_RUN_ID" --attempt "$attempt" --out "$RUNNER_TEMP/comment.md"
 
       # freshness is the fork's HIL run's: a newer push, run or attempt of this PR reports instead. Its runs are those of
-      # its head repository, branch and commit, whatever the fork names them; only where plan took the number from that
-      # name, PRs sharing the head, are they told apart by it
+      # its head repository, branch and commit, whatever the fork names them; only where PRs share the head by now, one
+      # opened since plan too, and this run has its PR's name are they told apart by it
       - name: Post the report
+        env:
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+          TITLE: ${{ github.event.workflow_run.display_title }}
+        shell: bash   # -o pipefail: a failed lookup must not read as an unshared head
         run: |
+          prs=$(gh api --paginate -X GET "repos/$GITHUB_REPOSITORY/pulls" -f state=all -f per_page=100 \
+                  -f head="${HEAD_REPO%%/*}:$HEAD_BRANCH" |
+                  jq -s 'map(.[] | select(.head.sha == env.HEAD_SHA and .head.ref == env.HEAD_BRANCH and
+                                          .head.repo.full_name == env.HEAD_REPO) | .number) | unique | length')
+          by_name=()
+          if [ "$prs" -gt 1 ] && [ "$TITLE" = "HIL PR #$PR" ]; then by_name=(--run-name "$TITLE"); fi
           if why=$(python3 "$G" post --repo "$GITHUB_REPOSITORY" --pr "$PR" --header hil-report \
                      --body-file "$RUNNER_TEMP/comment.md" --run-id "$RUN_ID" --attempt "$RUN_ATTEMPT" \
-                     --head-sha "$HEAD_SHA" --workflow hil.yml ${BY_TITLE:+--run-name "HIL PR #$PR"} 2>&1); then
+                     --head-sha "$HEAD_SHA" --workflow hil.yml "${by_name[@]}" 2>&1); then
             echo "$why"
           else
             code=$?

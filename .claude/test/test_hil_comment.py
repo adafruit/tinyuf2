@@ -302,6 +302,10 @@ sys.exit(int(os.environ["G_EXIT"]))
 # the runner's command by a step's `shell:` key: pipefail only where the step names bash
 SHELLS = {None: ['bash', '-e'], 'bash': ['bash', '--noprofile', '--norc', '-eo', 'pipefail']}
 
+# a gh whose pulls lookup answers PRS and exits PRS_EXIT, and how the workflow asks it for a fork's head
+GH_PULLS = '#!/bin/sh\necho "$*" >> "$ASKED"\nprintf "%s" "$PRS"\nexit "$PRS_EXIT"\n'
+PULLS_ASKED = 'api --paginate -X GET repos/o/r/pulls -f state=all -f per_page=100 -f head=f:b\n'
+
 
 class Cli(unittest.TestCase):
   def setUp(self):
@@ -398,61 +402,85 @@ class Cli(unittest.TestCase):
     self.assertEqual(self.post_step(2, 'unknown: gh api graphql: HTTP 502')[::2],
                      (2, '::error title=HIL report not posted::unknown: gh api graphql: HTTP 502\n'))
 
-  def test_a_forks_post_is_for_its_heads_runs_by_name_only_where_prs_share_the_head(self):
-    """The fork chooses its runs' names: one it renames must not leave an earlier report showing."""
-    for by_title, name in (('', {}), ('true', {'--run-name': RUN_NAME.format(5)})):
-      with self.subTest(by_title=by_title):
-        code, _, _, argv = self.g_step('Post the report', 0, 'created https://c/1', flow='hil_comment.yml', RUN_ID='9',
-                                       RUN_ATTEMPT='2', RUNNER_TEMP='/t', BY_TITLE=by_title)
+  def pulls_env(self, pages, title, fails=False):
+    """The env of a hil_comment.yml step that looks up the PRs of the fork's head: `pages` of them, by GH_PULLS."""
+    gh, asked = self.tmp / 'gh', self.tmp / 'asked'
+    gh.write_text(GH_PULLS)
+    gh.chmod(0o755)
+    asked.write_text('')
+    return {'HEAD_BRANCH': 'b', 'HEAD_REPO': 'f/r', 'TITLE': title, 'ASKED': str(asked), 'PRS_EXIT': str(int(fails)),
+            'PRS': ''.join(map(json.dumps, pages)), 'PATH': f'{self.tmp}:{os.environ["PATH"]}'}
+
+  def test_a_forks_post_is_for_its_heads_runs_by_name_only_where_prs_share_the_head_by_then(self):
+    """The fork chooses its runs' names: one it renames must not leave an earlier report showing, nor a sibling's newer
+    run make this one stale."""
+    head = {'ref': 'b', 'sha': 'a' * 40, 'repo': {'full_name': 'f/r'}}
+    pr = {'number': 5, 'state': 'open', 'head': head}
+    sibling, closed = dict(pr, number=8), dict(pr, number=8, state='closed')
+    other, mine = dict(sibling, head=dict(head, sha='c' * 40)), RUN_NAME.format(5)
+    post = {'flow': 'hil_comment.yml', 'RUN_ID': '9', 'RUN_ATTEMPT': '2', 'RUNNER_TEMP': '/t'}
+    # plan found the PR alone on its head
+    self.assertEqual(self.step("Resolve the PR from the run's metadata", 'hil_comment.yml',
+                               **self.pulls_env([[pr]], mine))[:2], (0, 'number=5\n'))
+    for what, pages, title, name in (
+        ('still alone', [[pr]], mine, {}),
+        ('alone, renamed', [[pr]], 'x', {}),
+        ('alone on two pages', [[pr], [pr]], mine, {}),
+        ('a sibling of another head', [[pr, other]], mine, {}),
+        ('a sibling since plan', [[pr, sibling]], mine, {'--run-name': mine}),
+        ('a closed sibling, over pages', [[pr], [closed]], mine, {'--run-name': mine}),
+        ('a sibling since plan, renamed', [[pr, sibling]], 'x', {}),
+        ("a sibling since plan, the sibling's name", [[pr, sibling]], RUN_NAME.format(8), {})):
+      with self.subTest(what):
+        code, _, _, argv = self.g_step('Post the report', 0, 'created https://c/1', **post,
+                                       **self.pulls_env(pages, title))
+        self.assertEqual((self.tmp / 'asked').read_text(), PULLS_ASKED)
         self.assertEqual((code, argv[0]), (0, 'post'))
         self.assertEqual(dict(zip(argv[1::2], argv[2::2])), {
           '--repo': 'o/r', '--pr': '5', '--header': 'hil-report', '--body-file': '/t/comment.md', '--run-id': '9',
           '--attempt': '2', '--head-sha': 'a' * 40, '--workflow': 'hil.yml', **name})
-    text = (ROOT / '.github' / 'workflows' / 'hil_comment.yml').read_text()
-    self.assertIn('      by-title: ${{ steps.resolve.outputs.by-title }}\n', text)
-    self.assertIn('      BY_TITLE: ${{ needs.plan.outputs.by-title }}\n', text)
+    for what, pages, fails in (('a failed lookup', [[pr]], True), ('no list', ['x'], False)):
+      with self.subTest(what):   # never read as unshared: nothing is posted
+        (self.tmp / 'argv.json').unlink(missing_ok=True)
+        code = self.step('Post the report', G=str(self.tmp / 'gh_pr_comment.py'), G_SAYS='', G_EXIT='0',
+                         G_ARGV=str(self.tmp / 'argv.json'), **post, **self.pulls_env(pages, mine, fails))[0]
+        self.assertNotEqual(code, 0)
+        self.assertFalse((self.tmp / 'argv.json').exists())
 
   def test_a_forks_run_name_picks_its_pr_only_where_prs_open_or_closed_share_the_head(self):
     head = {'ref': 'b', 'sha': 'a' * 40, 'repo': {'full_name': 'f/r'}}
     pr = {'number': 8, 'state': 'open', 'head': head}
     closed = dict(pr, number=5, state='closed')
-    gh, asked = self.tmp / 'gh', self.tmp / 'asked'
-    gh.write_text('#!/bin/sh\necho "$*" >> "$ASKED"\nprintf "%s" "$PRS"\nexit "$PRS_EXIT"\n')
-    gh.chmod(0o755)
     both = [[pr], [closed]]   # over pages
     foreign = [dict(pr, number=5, head=dict(head, **o)) for o in ({'sha': 'c' * 40}, {'ref': 'c'}, {'repo': None},
                                                                   {'repo': {'full_name': 'f/r2'}})]
-    for what, prs, title, number, shared in (
-        ('one PR, a foreign name', [[pr]], 'HIL PR #5', '8', False),
-        ('one closed PR', [[closed]], 'HIL PR #5', '', False),
-        ('others of another head', [[pr, *foreign]], 'HIL PR #5', '8', False),
-        ('only others', [foreign], 'HIL PR #5', '', False),
-        ('one PR on two pages', [[pr], [pr]], 'HIL PR #5', '8', False),
-        ('no PR', [[]], 'HIL PR #8', '', False),
-        ('several open', [[pr, dict(pr, number=9)]], 'HIL PR #9', '9', True),
-        ("a closed sibling, the open one's name", both, 'HIL PR #8', '8', True),
-        ("a closed sibling's name", both, 'HIL PR #5', '', True),
-        ("another head's name", [[pr, closed, dict(foreign[0], number=7)]], 'HIL PR #7', '', True),
-        ("no PR's name", both, 'HIL PR #99', '', True),
-        ('no run-name', both, 'HIL', '', True),
-        ('another form', both, 'HIL PR #8/files', '', True),
-        ('a second line', both, 'HIL PR #8\nboards=x', '', True),
-        ('a script', both, 'HIL PR #$(id)', '', True),
-        ('a failed lookup', [[pr]], 'HIL PR #8', None, False),
-        ('no list', ['x'], 'HIL PR #8', None, False)):
+    for what, prs, title, number in (
+        ('one PR, a foreign name', [[pr]], 'HIL PR #5', '8'),
+        ('one closed PR', [[closed]], 'HIL PR #5', ''),
+        ('others of another head', [[pr, *foreign]], 'HIL PR #5', '8'),
+        ('only others', [foreign], 'HIL PR #5', ''),
+        ('one PR on two pages', [[pr], [pr]], 'HIL PR #5', '8'),
+        ('no PR', [[]], 'HIL PR #8', ''),
+        ('several open', [[pr, dict(pr, number=9)]], 'HIL PR #9', '9'),
+        ("a closed sibling, the open one's name", both, 'HIL PR #8', '8'),
+        ("a closed sibling's name", both, 'HIL PR #5', ''),
+        ("another head's name", [[pr, closed, dict(foreign[0], number=7)]], 'HIL PR #7', ''),
+        ("no PR's name", both, 'HIL PR #99', ''),
+        ('no run-name', both, 'HIL', ''),
+        ('another form', both, 'HIL PR #8/files', ''),
+        ('a second line', both, 'HIL PR #8\nboards=x', ''),
+        ('a script', both, 'HIL PR #$(id)', ''),
+        ('a failed lookup', [[pr]], 'HIL PR #8', None),
+        ('no list', ['x'], 'HIL PR #8', None)):
       with self.subTest(what):
-        asked.write_text('')
-        code, output, _ = self.step(
-          "Resolve the PR from the run's metadata", 'hil_comment.yml', HEAD_BRANCH='b', HEAD_REPO='f/r', TITLE=title,
-          ASKED=str(asked), PRS=''.join(map(json.dumps, prs)), PRS_EXIT=str(int(what == 'a failed lookup')),
-          PATH=f'{self.tmp}:{os.environ["PATH"]}')
+        code, output, _ = self.step("Resolve the PR from the run's metadata", 'hil_comment.yml',
+                                    **self.pulls_env(prs, title, what == 'a failed lookup'))
         if number is None:
           self.assertNotEqual(code, 0)
           self.assertEqual(output, '')
-        else:   # the post matches runs by name only where PRs share the head
-          self.assertEqual((code, output), (0, f'number={number}\nby-title={"true" if shared else ""}\n'))
-        self.assertEqual(asked.read_text(),
-                         'api --paginate -X GET repos/o/r/pulls -f state=all -f per_page=100 -f head=f:b\n')
+        else:
+          self.assertEqual((code, output), (0, f'number={number}\n'))
+        self.assertEqual((self.tmp / 'asked').read_text(), PULLS_ASKED)
 
   def test_only_the_newest_selection_and_build_of_each_planned_board_are_downloaded_by_id(self):
     """download-artifact logs the name and digest of each it takes, and the runner takes a `##[command]` in them."""
