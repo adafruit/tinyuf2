@@ -7,7 +7,8 @@ the job.
   hil_ci.py --board B [B ...] --roster test/hil/ci.json --out DIR --hosted DIR [--lock-wait S]
             [--fail-at STEP] [--firmware-only]
 
-`--firmware-only`: the builds are a fork's (SKILL.md Build, Fork), each admitted in a process of its own.
+`--firmware-only`: the builds are a fork's (SKILL.md Build, Fork), each admitted in a process of its own; a board of
+KEPT_BOOTLOADER is refused.
 `--out` is this run's directory under a state directory kept across runs (`<state>/<run id>`): the build
 record, each board's run directory (`hil_test.py run --run-root`: its report, hil.log and output) and the
 `<board>.started` / `<board>.done` markers go there; the battery touches `.started` once it holds the board
@@ -32,6 +33,7 @@ tinyuf2 left still running).
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -56,6 +58,9 @@ STEPS = ('install', 'dfu', 'copy', 'app-ran', 'reenter', 'recopy', 'cleanup')   
 LOCK_WAIT = 600
 FORK_ADMIT_TIMEOUT = 300   # seconds; hil_hosted.py limits its own CPU time below it
 PRUNE_DAYS = 30
+# never given a fork's firmware: the rig's other users boot these through the TinyUF2 a battery leaves and never rewrite
+# it (Adafruit_TinyUSB_Arduino, ArduinoCore-samd and tinyusb flash metro_m4_express from 0x4000 up)
+KEPT_BOOTLOADER = ('metro_m4_express',)
 
 
 def roster_entries(roster):
@@ -300,9 +305,13 @@ def run_board(board, roster, out, state, lock_wait, hosted, fail_at=None, marker
 
 def summary(rows, roster):
   """The rows as a table: the native verdict, which decides the exit, and the shared run rules' verdict where it
-  differs or the report could not be prepared."""
+  differs or the report could not be prepared. Details are shown as code spans: a fork's record reaches them. agentrc's
+  literal() is not used, since this is written without a usable agentrc too."""
   def cell(text):
-    return ' '.join(text.replace('|', '/').splitlines())
+    text = ' '.join(text.replace('|', '/').split())
+    fence = '`' * (max(map(len, re.findall('`+', text)), default=0) + 1)
+    pad = ' ' if '`' in (text[:1], text[-1:]) else ''
+    return text and f'{fence}{pad}{text}{pad}{fence}'
 
   def shared(r):
     if 'sharedVerdict' not in r or (r['sharedVerdict'] == r['verdict'] and not r['sharedDetail'].startswith(UNPREPARED)):
@@ -334,6 +343,9 @@ def main(argv=None):
   unknown = sorted(set(boards) - set(roster_boards(args.roster)))
   if unknown:
     ap.error(f'not in {args.roster}: {unknown}')
+  kept = sorted(set(boards) & set(KEPT_BOOTLOADER)) if args.firmware_only else []
+  if kept:
+    ap.error(f"{kept}: a fork's TinyUF2 would stay there for the board's other users")
   args.out.mkdir(parents=True, exist_ok=True)
   (args.out / UPLOAD_VIEWS).unlink(missing_ok=True)
   state = args.out.parent

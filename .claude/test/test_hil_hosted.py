@@ -17,6 +17,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / '.claude' / 'skills' / 'hil-contract' / 'scripts'))
 import hil_hosted as hh  # noqa: E402
+import test_board_facts as tbf  # noqa: E402   its hand-built artifacts
 from test_hil_ci import workflow_job  # noqa: E402
 
 ht, cb = hh.ht, hh.cb
@@ -388,9 +389,9 @@ class Hosted(unittest.TestCase):
 
   FLASH_ARGS = b'--flash-mode dio --flash-size 16MB\n0x0 bootloader/bootloader.bin\n'
 
-  def fork_build(self, board=BOARD):
+  def fork_build(self, board=BOARD, rec=None):
     """A build of another commit, agentrc and roster, with a link and a script beside its files."""
-    rec = self.idf_tree(board) if board == BOARD else self.cmake_tree(board)
+    rec = rec or (self.idf_tree(board) if board == BOARD else self.cmake_tree(board))
     if board == BOARD:
       (cb.BUILD_DIR / f'cmake-build-{board}' / 'flash_args').write_bytes(self.FLASH_ARGS)
       rec['boards'][0]['sha256']['flash_args'] = hh.sha256(self.FLASH_ARGS)
@@ -416,6 +417,53 @@ class Hosted(unittest.TestCase):
         self.assertEqual(record.read_bytes(), (artifact / hh.record_name(board)).read_bytes())
         root = cb.BUILD_DIR / f'cmake-build-{board}'
         self.assertEqual({p.relative_to(root).as_posix() for p in root.rglob('*') if p.is_file()}, names)
+
+  def fork_images(self, board, files=None, **facts):
+    """fork_build of cmake `board` with images the battery's checks read, `facts` and `files` ({rel: bytes}) over
+    them, hashed as they are."""
+    rec = self.cmake_tree(board)
+    root, row = cb.BUILD_DIR / f'cmake-build-{board}', rec['boards'][0]
+    build = tbf.Build(root)
+    build.text = tbf.INFO + b'TinyUF2 Bootloader 1.0\r\n'
+    build.facts.update(tbf.words(**facts))
+    build.write()
+    images = {'tinyuf2.hex': (root / '_bin/tinyuf2.hex').read_bytes(),
+              '_bin/apps/blinky.uf2': ht.pack_uf2([(tbf.APP, b'b' * 256)], tbf.FACT_WORDS['family'])}
+    for rel, data in {**images, **(files or {})}.items():
+      (root / rel).write_bytes(data)
+    row['sha256'] = {rel: hh.sha256((root / rel).read_bytes()) for rel in row['sha256']}
+    return self.fork_build(board, rec)
+
+  def test_a_forks_images_pass_every_check_of_the_battery_or_refuse(self):
+    board = 'stm32h743nucleo'
+    mock.patch.object(ht, 'check_flasher').start()   # the host's tools
+    mock.patch.object(ht.shutil, 'which', return_value='/usr/bin/mcopy').start()
+    fixture = mock.patch.object(ht, 'fixture', wraps=ht.fixture).start()
+
+    def admit():
+      return hh.admit(self.hosted / board, board, str(self.roster), self.out, firmware_only=True)
+    self.fork_images(board)
+    record = admit()
+    fixture.assert_called_once()
+    self.assertEqual(ht.RECORDS, {})
+    with self.assertRaisesRegex(ht.Refused, f'head {"0" * 40} differs from the checkout'):
+      ht.record_row(record, ht.load_board(self.roster, board))   # never as this repository's own
+    family = tbf.FACT_WORDS['family']
+    cases = {
+      'a double-tap delay over the limit': (dict(dbl_tap_delay=tbf.bf.MAX_DBL_TAP_DELAY_MS + 1), 'TINYUF2_DBL_TAP_DELAY'),
+      'a corrupt BIN': (dict(files={'_bin/tinyuf2.bin': b'other'}), 'tinyuf2.bin'),
+      'an installed HEX that is not the BIN': (dict(files={'tinyuf2.hex': tbf.ihex(b'other', tbf.BOOT).encode()}),
+                                               'do not hold the same bytes'),
+      'a blinky outside the app': (dict(files={'_bin/apps/blinky.uf2': ht.pack_uf2([(tbf.BOOT, b'b' * 256)], family)}),
+                                   'block 0 is not'),
+    }
+    for what, (over, err) in cases.items():
+      with self.subTest(what):
+        hh.shutil.rmtree(self.hosted)
+        self.fork_images(board, **over)
+        with self.assertRaisesRegex(ht.Refused, err):
+          admit()
+        self.assertEqual(ht.RECORDS, {})
 
   def test_a_forks_build_that_is_not_its_records_or_not_this_boards_refuses(self):
     def row(**over):

@@ -468,9 +468,9 @@ class Stubbed(unittest.TestCase):
     for what, battery, patch, shared in (
         ('a pass', {'row': passed, 'meta': self.meta()}, contextlib.nullcontext(), ''),
         ('a pass under a run caveat', {'row': passed, 'report': {'caveat': 'probe | unverified'}, 'meta': self.meta()},
-         contextlib.nullcontext(), 'blocker: run caveat denies a pass: probe / unverified'),
+         contextlib.nullcontext(), '`blocker: run caveat denies a pass: probe / unverified`'),
         ('an unprepared report', {'row': passed}, mock.patch.object(hil_ci, 'REPORT_CORE', 'skills/hil/scripts/missing.py'),
-         'blocker: report not prepared')):
+         '`blocker: report not prepared')):
       with self.subTest(what), patch, mock.patch.dict(os.environ, {'GITHUB_STEP_SUMMARY': str(step_summary)}):
         step_summary.write_text('')
         out = self.state / what.replace(' ', '-')
@@ -489,8 +489,17 @@ class Stubbed(unittest.TestCase):
     blocked = {'board': BOARD, 'verdict': 'blocker', 'detail': 'held', 'sharedVerdict': 'blocker'}
     lines = hil_ci.summary([dict(blocked, sharedDetail='run aborted: held'),
                             dict(blocked, sharedDetail='report not prepared: OSError: x')], 'ci.json').splitlines()
-    self.assertEqual(lines[-2:], [f'| {BOARD} | blocker | held |  |',   # the same verdict: nothing more to show
-                                  f'| {BOARD} | blocker | held | blocker: report not prepared: OSError: x |'])
+    self.assertEqual(lines[-2:], [f'| {BOARD} | blocker | `held` |  |',   # the same verdict: nothing more to show
+                                  f'| {BOARD} | blocker | `held` | `blocker: report not prepared: OSError: x` |'])
+
+  def test_no_text_of_a_forks_record_renders_in_the_summary(self):
+    for detail, shown in (('![x](https://e.invalid/p.svg) [l](https://e.invalid) a|b\n<img src=x>',
+                           '`![x](https://e.invalid/p.svg) [l](https://e.invalid) a/b <img src=x>`'),
+                          ('`` ![x](y) `', '``` `` ![x](y) ` ```')):   # no fence of its own closes the span
+      with self.subTest(detail):
+        r = {'board': BOARD, 'verdict': 'not-run', 'detail': detail, 'sharedVerdict': 'blocker', 'sharedDetail': 'a`b'}
+        self.assertEqual(hil_ci.summary([r], 'ci.json').splitlines()[-1],
+                         f'| {BOARD} | not-run | {shown} | ``blocker: a`b`` |')
 
   def test_a_run_without_a_report_is_a_blocker(self):
     self.assertEqual(run_report.verdict(137, None, BOARD)[0], 'blocker')
@@ -573,6 +582,17 @@ class Stubbed(unittest.TestCase):
       self.main('--board', BOARD, 'frdm_k64f')
     with self.assertRaises(SystemExit), mock.patch.object(sys, 'stderr', io.StringIO()):
       self.main('--board', BOARD, '--fail-at', 'rm-rf')
+
+  def test_a_board_whose_other_users_keep_its_bootloader_is_refused_a_forks_build(self):
+    kept = hil_ci.KEPT_BOOTLOADER[0]
+    self.roster.write_text(json.dumps({'boards': [{'name': kept}]}))
+    self.admit_ok = False
+    with mock.patch.object(sys, 'stderr', io.StringIO()), self.assertRaises(SystemExit) as e:
+      self.main('--board', kept, '--firmware-only')
+    self.assertEqual(e.exception.code, 2)
+    self.assertFalse(self.out.exists())
+    self.assertEqual(self.main('--board', kept), 1)   # this repository's own build reaches its admission
+    self.assertEqual([a[0] for a in self.admitted], [kept])
 
   def test_the_fail_at_steps_are_the_runners(self):
     self.assertEqual(hil_ci.STEPS, (*ht.STEPS['esp'], 'cleanup'))

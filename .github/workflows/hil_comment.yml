@@ -47,9 +47,18 @@ jobs:
           HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
           HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
           PRS_JSON: ${{ toJSON(github.event.workflow_run.pull_requests) }}
+          TITLE: ${{ github.event.workflow_run.display_title }}
         run: |
           num=$(python3 "$G" pr --repo "$GITHUB_REPOSITORY" --head-sha "$HEAD_SHA" \
                   --head-branch "$HEAD_BRANCH" --head-repo "$HEAD_REPO" --prs "$PRS_JSON")
+          # PRs sharing this head: hil.yml's run-name tells them apart, the fork's own word, so only of an open PR of
+          # exactly this head
+          if [ -z "$num" ] && [[ "$TITLE" =~ ^HIL\ PR\ #([0-9]+)$ ]]; then
+            pr=$(gh api "repos/$GITHUB_REPOSITORY/pulls/${BASH_REMATCH[1]}")
+            num=$(jq -r 'select(.state == "open" and .base.repo.full_name == env.GITHUB_REPOSITORY and
+                                .head.repo.full_name == env.HEAD_REPO and .head.ref == env.HEAD_BRANCH and
+                                .head.sha == env.HEAD_SHA) | .number' <<< "$pr")
+          fi
           echo "number=$num" >> "$GITHUB_OUTPUT"
 
       - name: Download the selection
@@ -61,7 +70,7 @@ jobs:
           run-id: ${{ github.event.workflow_run.id }}
           github-token: ${{ github.token }}
 
-      # untrusted: only commissioned boards of this branch's roster reach the rig job
+      # untrusted: only boards the rig takes from a fork by this branch's roster reach the rig job
       - name: The boards of the fork's selection
         id: boards
         run: |
@@ -206,16 +215,17 @@ jobs:
           attempt=${RIG_ATTEMPT:-$GITHUB_RUN_ATTEMPT}
           python3 "$H"/hil_comment.py render --summary "$RUNNER_TEMP/hil-out/summary.json" \
             --selection "$RUNNER_TEMP/selection/hil-selection.json" --views "$RUNNER_TEMP/hil-out/upload-views" \
-            --roster ci.json --head "$HEAD_SHA" --tested "$GITHUB_SHA" --fork-build-url "$RUN_URL" "${changed[@]}" \
+            --roster test/hil/ci.json --head "$HEAD_SHA" --tested "$GITHUB_SHA" --fork-build-url "$RUN_URL" "${changed[@]}" \
             --run-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$attempt" \
             --run-id "$GITHUB_RUN_ID" --attempt "$attempt" --out "$RUNNER_TEMP/comment.md"
 
-      # freshness is the fork's HIL run's: a newer push, run or attempt reports instead
+      # freshness is the fork's HIL run's: a newer push, run or attempt of this PR reports instead; its runs are told
+      # from those of a PR sharing its head by hil.yml's run-name, so a fork that changes that name gets no report
       - name: Post the report
         run: |
           if why=$(python3 "$G" post --repo "$GITHUB_REPOSITORY" --pr "$PR" --header hil-report \
                      --body-file "$RUNNER_TEMP/comment.md" --run-id "$RUN_ID" --attempt "$RUN_ATTEMPT" \
-                     --head-sha "$HEAD_SHA" --workflow hil.yml 2>&1); then
+                     --head-sha "$HEAD_SHA" --workflow hil.yml --run-name "HIL PR #$PR" 2>&1); then
             echo "$why"
           else
             code=$?

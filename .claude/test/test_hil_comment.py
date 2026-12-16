@@ -25,6 +25,7 @@ META = {'roster': 'ci.json', 'head': '4f1c2e9aaaaaaaaa', 'tested': '8a7d3b0bbbbb
         'runUrl': 'https://github.com/o/r/actions/runs/39512345678/attempts/1', 'runId': '39512345678', 'attempt': '1'}
 OK = {s: True for s in ('install', 'dfu', 'copy', 'app-ran', 'reenter')}
 RUN_NAME = 'HIL PR #{}'   # hil.yml's run-name for a PR
+FORK = dict(META, roster='test/hil/ci.json', forkBuildUrl='https://x/runs/9', changed=['src/a.c'])
 
 
 def row(board, verdict='pass', shared='pass', **kw):
@@ -213,7 +214,7 @@ class Render(unittest.TestCase):
     self.assertIn('- `` ports/`x` ``: `<b>none</b>`\n', body)
 
   def test_a_forks_report_names_the_harness_and_what_of_it_did_not_run(self):
-    meta = dict(META, forkBuildUrl='https://x/runs/9', changed=['src/a.c'])
+    meta = FORK
     text = hc.render({'boards': [row('b')]}, selection(), meta)
     self.assertIn('· [build](https://x/runs/9) · [run ', text)
     self.assertIn(f'tested with the default branch\'s harness (`{META["tested"][:7]}`).', text)
@@ -222,8 +223,26 @@ class Render(unittest.TestCase):
     self.assertIn('Not exercised on the rig, changed by this pull request: `test/hil/ci.json`, '
                   '`.github/workflows/hil.yml`.', text)
     self.assertIn('could not be read', hc.render(None, selection(), dict(meta, changed=None)))
-    self.assertIn("_The fork's run selected 0 boards._", hc.render(None, selection(0, full=True), meta))
+    self.assertNotIn('no board ran', text := hc.render(None, selection(0, full=True), meta))
+    self.assertIn("_The fork's run selected 0 boards._", text)
     self.assertIn("_The fork's run selected 2 boards._", hc.render(None, selection(2, full=True), meta))
+
+  def test_a_forks_boards_the_rig_does_not_take_are_reported_as_not_run(self):
+    sel = {'boards': ['stm32f407disco', 'max32666fthr', 'metro_m4_express', '[x](y)'],
+           'uncovered': [{'target': 'ports/ch32v20x', 'reason': 'none here'}]}
+    missing = "not commissioned in the default branch's roster: not run"
+    dropped = [f'- `max32666fthr`: `{missing}`',
+               "- `metro_m4_express`: `its other users keep its bootloader, never a fork's: not run`",
+               f'- `[x](y)`: `{missing}`']
+    text = hc.render({'boards': [row('stm32f407disco')]}, sel, FORK)
+    self.assertIn('### ci.json (ci.lan)\n', text)
+    self.assertIn('**✅ 1 passed**', text)
+    self.assertIn('\n'.join(['Not covered on this rig:', '- `ports/ch32v20x`: `none here`', *dropped]) + '\n', text)
+    self.assertIn('(run incomplete)', hc.render(None, sel, FORK))   # a board was to run
+    text = hc.render(None, dict(sel, boards=sel['boards'][1:]), FORK)
+    self.assertIn('**The rig takes none of them from a fork: no board ran.**', text)
+    self.assertNotIn('run incomplete', text)
+    self.assertTrue(text.endswith('\n'.join(dropped) + '\n'), text)
 
   def test_a_selection_not_of_its_shape_is_unavailable(self):
     with tempfile.TemporaryDirectory() as d:
@@ -237,7 +256,7 @@ class Render(unittest.TestCase):
   def test_only_commissioned_boards_of_this_roster_reach_a_forks_rig_job(self):
     with tempfile.TemporaryDirectory() as d:
       sel, out = Path(d) / 's.json', Path(d) / 'out'
-      for boards, want in ((['stm32f407disco', 'mine; id', '$(id)', 'x\nboards=y', 'max32666fthr'],
+      for boards, want in ((['stm32f407disco', 'mine; id', '$(id)', 'x\nboards=y', 'max32666fthr', 'metro_m4_express'],
                             'stm32f407disco'), (['stm32f407disco', 3], ''), ('stm32f407disco', ''), (None, '')):
         with self.subTest(boards=boards), mock.patch.dict(os.environ, {'GITHUB_OUTPUT': str(out)}), \
              contextlib.redirect_stdout(io.StringIO()):
@@ -296,9 +315,9 @@ class Cli(unittest.TestCase):
                                 '--attempt', '1', '--out', str(out)]), 0)
     self.assertIn('**HIL report unavailable', out.read_text(encoding='utf-8'))
 
-  def step(self, name, **env):
-    """The workflow's step `name` run as the runner runs it: (exit, its GITHUB_OUTPUT, its stdout)."""
-    text = (ROOT / '.github' / 'workflows' / 'hil.yml').read_text()
+  def step(self, name, flow='hil.yml', **env):
+    """Step `name` of the workflow `flow` run as the runner runs it: (exit, its GITHUB_OUTPUT, its stdout)."""
+    text = (ROOT / '.github' / 'workflows' / flow).read_text()
     body = re.search(rf'\n      - name: {re.escape(name)}\n(?:        .*\n)*?        run: \|\n((?:          .*\n)+)',
                      text).group(1)
     output = self.tmp / 'github-output'
@@ -307,12 +326,12 @@ class Cli(unittest.TestCase):
                        env=dict(self.env, GITHUB_OUTPUT=str(output), **env), capture_output=True, text=True)
     return p.returncode, output.read_text(), p.stdout
 
-  def g_step(self, name, code, says):
+  def g_step(self, name, code, says, **env):
     """Step `name` over a stand-in gh_pr_comment.py exiting `code` after printing `says`: (exit, its GITHUB_OUTPUT,
     its stdout, the stand-in's argv)."""
     g, argv = self.tmp / 'gh_pr_comment.py', self.tmp / 'argv.json'
     g.write_text(G)
-    code, output, stdout = self.step(name, G=str(g), G_ARGV=str(argv), G_SAYS=says, G_EXIT=str(code))
+    code, output, stdout = self.step(name, G=str(g), G_ARGV=str(argv), G_SAYS=says, G_EXIT=str(code), **env)
     return code, output, stdout, json.loads(argv.read_text())
 
   def fresh_step(self, code, says):
@@ -354,6 +373,43 @@ class Cli(unittest.TestCase):
                      (0, '::notice title=HIL report not posted::stale: run 8 is newer than run 7\n'))
     self.assertEqual(self.post_step(2, 'unknown: gh api graphql: HTTP 502')[::2],
                      (2, '::error title=HIL report not posted::unknown: gh api graphql: HTTP 502\n'))
+
+  def test_a_forks_post_is_for_this_prs_runs_alone(self):
+    code, _, _, argv = self.g_step('Post the report', 0, 'created https://c/1', flow='hil_comment.yml', RUN_ID='9',
+                                   RUN_ATTEMPT='2', RUNNER_TEMP='/t')
+    self.assertEqual((code, argv[0]), (0, 'post'))
+    self.assertEqual(dict(zip(argv[1::2], argv[2::2])), {
+      '--repo': 'o/r', '--pr': '5', '--header': 'hil-report', '--body-file': '/t/comment.md', '--run-id': '9',
+      '--attempt': '2', '--head-sha': 'a' * 40, '--workflow': 'hil.yml', '--run-name': RUN_NAME.format(5)})
+
+  def test_a_forks_run_name_picks_its_pr_only_where_the_lookup_finds_none_and_the_head_is_its_own(self):
+    pr = {'number': 8, 'state': 'open', 'base': {'repo': {'full_name': 'o/r'}},
+          'head': {'ref': 'b', 'sha': 'a' * 40, 'repo': {'full_name': 'f/r'}}}
+    gh, asked = self.tmp / 'gh', self.tmp / 'asked'
+    gh.write_text('#!/bin/sh\necho "$*" >> "$ASKED"\n[ -n "$PR_JSON" ] || exit 1\necho "$PR_JSON"\n')
+    gh.chmod(0o755)
+    head = pr['head']
+    for what, found, title, doc, want, calls in (
+        ('one PR', '5', 'HIL PR #8', pr, (0, 'number=5\n'), 0),
+        ('several', '', 'HIL PR #8', pr, (0, 'number=8\n'), 1),
+        ('no run-name', '', 'HIL', pr, (0, 'number=\n'), 0),
+        ('another form', '', 'HIL PR #8/files', pr, (0, 'number=\n'), 0),
+        ('a script', '', 'HIL PR #$(id)', pr, (0, 'number=\n'), 0),
+        ('closed', '', 'HIL PR #8', dict(pr, state='closed'), (0, 'number=\n'), 1),
+        ('another base', '', 'HIL PR #8', dict(pr, base={'repo': {'full_name': 'x/r'}}), (0, 'number=\n'), 1),
+        ('another branch', '', 'HIL PR #8', dict(pr, head=dict(head, ref='c')), (0, 'number=\n'), 1),
+        ('another commit', '', 'HIL PR #8', dict(pr, head=dict(head, sha='c' * 40)), (0, 'number=\n'), 1),
+        ('another repo', '', 'HIL PR #8', dict(pr, head=dict(head, repo={'full_name': 'g/r'})), (0, 'number=\n'), 1),
+        ('a deleted repo', '', 'HIL PR #8', dict(pr, head=dict(head, repo=None)), (0, 'number=\n'), 1),
+        ('no answer', '', 'HIL PR #8', None, (1, ''), 1)):
+      with self.subTest(what):
+        asked.write_text('')
+        code, output, _, _ = self.g_step(
+          "Resolve the PR from the run's metadata", 0, found, flow='hil_comment.yml', HEAD_BRANCH='b', HEAD_REPO='f/r',
+          PRS_JSON='[]', TITLE=title, PR_JSON=json.dumps(doc) if doc else '', ASKED=str(asked),
+          PATH=f'{self.tmp}:{os.environ["PATH"]}')
+        self.assertEqual((code, output), want)
+        self.assertEqual(asked.read_text(), 'api repos/o/r/pulls/8\n' * calls)
 
   def test_the_rig_artifact_is_the_rig_jobs_attempts_and_fresh_checks_this_one(self):
     # re-running failed jobs keeps a passed rig job's outputs and artifact, so the pr-comment job's own attempt has none

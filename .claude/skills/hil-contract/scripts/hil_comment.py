@@ -8,8 +8,9 @@ rendered as Markdown. The workflow checks freshness and posts it with agentrc's 
   hil_comment.py fork-plan --selection PATH --roster PATH
 
 `--fork-build-url`: the PR is a fork's, built by the run at URL and tested by run N with this checkout's harness, the
-commit `--tested`; `--changed` lists the PR's files, one per line. `fork-plan` writes `boards=`, the commissioned
-boards of this roster that a fork's selection names, to $GITHUB_OUTPUT.
+commit `--tested`; `--changed` lists the PR's files, one per line, and `--roster` is the roster's checkout-relative
+path, by which the selected boards the rig does not take are reported (fork_split). `fork-plan` writes `boards=`, those
+it takes, to $GITHUB_OUTPUT.
 A missing or unreadable `--summary` or `--selection` renders as such, never as a pass or as no affected boards.
 Stdlib only, it runs on a hosted runner, with gh_pr_comment.py's artifact read and text handling from the agentrc
 the bootstrap selects (agentrc.py).
@@ -159,10 +160,10 @@ def fork_note(harness, changed):
 
 def render(summary, selection, meta, views='upload'):
   """The comment body. `summary` and `selection` are the parsed files or None; `meta` is {roster, head, tested,
-  runUrl, runId, attempt}, for a fork's PR also {forkBuildUrl, changed}."""
+  runUrl, runId, attempt}, for a fork's PR also {forkBuildUrl, changed} and `roster` a path."""
   fork = meta.get('forkBuildUrl')
   built = f'[build]({fork})' if fork else f'tested `{meta["tested"][:7]}`'
-  lines = [TITLE, '', f'### {meta["roster"]} (ci.lan)', '',
+  lines = [TITLE, '', f'### {Path(meta["roster"]).name} (ci.lan)', '',
            f'_PR head `{meta["head"][:7]}` · {built} · '
            f'[run {meta["runId"]}, attempt {meta["attempt"]}]({meta["runUrl"]})_', '']
   if fork:
@@ -172,7 +173,11 @@ def render(summary, selection, meta, views='upload'):
     lines += ['_Selection unavailable._', '']
   elif fork:   # the fork's own claim of what its change reaches
     lines += [f'_The fork\'s run selected {len(boards)} board{"s" if len(boards) != 1 else ""}._', '']
-    if not boards:
+    rig, dropped = fork_split(boards, meta['roster'])
+    selection = dict(selection, uncovered=(selection.get('uncovered') or []) + dropped)
+    if not rig and summary is None:
+      if boards:
+        lines += ['**The rig takes none of them from a fork: no board ran.**', '']
       return finish(lines + uncovered(selection))
   elif not boards:
     lines += ['_No affected boards on this rig; no HIL run for this push._', ''] + uncovered(selection)
@@ -215,10 +220,18 @@ def read_selection(path):
   return sel if ok else None
 
 
+def fork_split(named, roster):
+  """The boards of a fork's selection as (those the rig job runs, the rest as `uncovered` items). `named` is untrusted:
+  only names this roster has reach the rig job."""
+  rig = [b for b in hil_ci.split(roster, [b for b in hil_ci.roster_boards(roster) if b in named])[0]
+         if b not in hil_ci.KEPT_BOOTLOADER]
+  return rig, [{'target': b, 'reason': "its other users keep its bootloader, never a fork's: not run"
+                if b in hil_ci.KEPT_BOOTLOADER else "not commissioned in the default branch's roster: not run"}
+               for b in dict.fromkeys(named) if b not in rig]
+
+
 def fork_plan(selection, roster):
-  """`selection` is untrusted: only names this roster has reach the rig job."""
-  named = (read_selection(selection) or {}).get('boards') or []
-  boards = hil_ci.split(roster, [b for b in hil_ci.roster_boards(roster) if b in named])[0]
+  boards = fork_split((read_selection(selection) or {}).get('boards') or [], roster)[0]
   with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as f:
     f.write(f'boards={" ".join(boards)}\n')
   print('boards:', ' '.join(boards) or 'none')
@@ -232,7 +245,7 @@ def main(argv=None):
   r.add_argument('--summary', required=True, help="hil_ci.py's summary.json, which may be missing")
   r.add_argument('--selection', required=True, help="the select job's hil-selection.json, which may be missing")
   r.add_argument('--views', required=True, help="hil_ci.py's upload-views decision file, which may be missing")
-  r.add_argument('--roster', required=True, help='roster file name, e.g. ci.json')
+  r.add_argument('--roster', required=True, help="roster file name, e.g. ci.json; a fork's PR: checkout-relative")
   r.add_argument('--head', required=True, help="the PR's head SHA")
   r.add_argument('--tested', required=True, help='the merge commit the rig tested')
   r.add_argument('--run-url', required=True)
