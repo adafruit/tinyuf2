@@ -30,6 +30,7 @@ jobs:
       number: ${{ steps.resolve.outputs.number }}
       by-title: ${{ steps.resolve.outputs.by-title }}
       boards: ${{ steps.boards.outputs.boards }}
+      builds: ${{ steps.builds.outputs.builds }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -79,6 +80,22 @@ jobs:
           python3 "$H"/hil_comment.py fork-plan --selection "$RUNNER_TEMP/selection/hil-selection.json" \
             --roster test/hil/ci.json
 
+      # by exact name, the newest of each: the fork names its artifacts, download-artifact logs those it takes, and the
+      # runner takes a ##[command] anywhere in a logged line. Here, since the farm's hosts are not provisioned with gh
+      - name: The builds of those boards
+        id: builds
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          BOARDS: ${{ steps.boards.outputs.boards }}
+        run: |
+          ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/artifacts?per_page=100" |
+                  jq -rs '(env.BOARDS | split(" ") | map("hil-build-" + .)) as $names |
+                          map(.artifacts[] | select(.name | IN($names[]))) |
+                          group_by(.name) | map(max_by(.id).id) | join(",")')
+          echo "builds=$ids" >> "$GITHUB_OUTPUT"
+
   # hil.yml's hil-run with this branch's harness, roster and agentrc pin, and the fork's firmware alone
   hil-run-fork:
     needs: plan
@@ -121,11 +138,13 @@ jobs:
           git submodule update --init --depth 1 lib/uf2
           python3 "$H"/agentrc.py fetch
 
+      # without an id the action takes every artifact of the run: skipped, the boards are not-run
       - name: Fetch the fork's builds
+        if: needs.plan.outputs.builds != ''
         continue-on-error: true
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: hil-build-*
+          artifact-ids: ${{ needs.plan.outputs.builds }}
           merge-multiple: true
           path: ${{ runner.temp }}/hil-build
           run-id: ${{ github.event.workflow_run.id }}

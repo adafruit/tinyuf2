@@ -438,6 +438,34 @@ class Cli(unittest.TestCase):
         self.assertEqual((code, output), (want[0], ('by-title=true\n' if calls and not code else '') + want[1]))
         self.assertEqual(asked.read_text(), 'api repos/o/r/pulls/8\n' * calls)
 
+  def test_only_the_newest_build_of_each_planned_board_reaches_a_forks_rig_job(self):
+    """download-artifact logs each name it matches, and the runner takes a `##[command]` in it."""
+    gh = self.tmp / 'gh'
+    gh.write_text('#!/bin/sh\n[ "$*" = "api --paginate repos/o/r/actions/runs/9/artifacts?per_page=100" ] || exit 1\n'
+                  '[ -n "$PAGES" ] || exit 1\nprintf "%s" "$PAGES"\n')
+    gh.chmod(0o755)
+    hostile = [(7, 'hil-build-##[add-mask]1%0A'), (8, 'hil-build-a##[add-mask]1'), (9, 'hil-build-'), (10, 'a'),
+               (11, 'hil-build-a b'), (12, 'hil-build-c'), (13, 'x-hil-build-a'), (14, 'hil-build-a\nbuilds=1')]
+    for what, boards, pages, want in (
+        ('hostile names', 'a b', [[*hostile, (1, 'hil-build-a')], [(2, 'hil-build-b')]], (0, 'builds=1,2\n')),
+        ('duplicates, over pages', 'a b', [[(3, 'hil-build-a'), (5, 'hil-build-a')], [(4, 'hil-build-a')]],
+         (0, 'builds=5\n')),
+        ('no match', 'a b', [hostile], (0, 'builds=\n')),
+        ('no artifact', 'a b', [[]], (0, 'builds=\n')),
+        ('no board', '', [[*hostile, (1, 'hil-build-a')]], (0, 'builds=\n')),
+        ('no answer', 'a b', [], (1, ''))):
+      with self.subTest(what):
+        doc = ''.join(json.dumps({'total_count': 9, 'artifacts': [{'id': i, 'name': n} for i, n in page]})
+                      for page in pages)
+        self.assertEqual(self.step('The builds of those boards', 'hil_comment.yml', RUN_ID='9', BOARDS=boards,
+                                   PAGES=doc, PATH=f'{self.tmp}:{os.environ["PATH"]}'), (*want, ''))
+    text = (ROOT / '.github' / 'workflows' / 'hil_comment.yml').read_text()
+    self.assertIn('      builds: ${{ steps.builds.outputs.builds }}\n', text)
+    fetch = re.search(r"\n      - name: Fetch the fork's builds\n((?:        .*\n)+)", text).group(1)
+    self.assertIn("        if: needs.plan.outputs.builds != ''\n", fetch)   # no id is every artifact to the action
+    self.assertIn('          artifact-ids: ${{ needs.plan.outputs.builds }}\n', fetch)
+    self.assertNotRegex(fetch, r'\n          (name|pattern):')
+
   def test_the_rig_artifact_is_the_rig_jobs_attempts_and_fresh_checks_this_one(self):
     # re-running failed jobs keeps a passed rig job's outputs and artifact, so the pr-comment job's own attempt has none
     text = (ROOT / '.github' / 'workflows' / 'hil.yml').read_text()
