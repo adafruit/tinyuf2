@@ -127,6 +127,7 @@ FLASH_SCRIPT = 'tinyuf2.jlink'   # the J-Link flash target's own command file: t
 # ports whose update-tinyuf2.uf2 is the bootloader BIN itself, written in place (ports/mimxrt10xx/CMakeLists.txt); the
 # sector board_flash.c erases and programs is its _flash_cache's size (flashCache); every other port's is a self_update app
 UPDATE_PORTS = {'mimxrt10xx'}
+CI_DONE_WAIT = 5   # s for hil_ci.py's `.done` once its battery's lock is free (run_task)
 # the interrupt's raw write (SKILL.md Update, step 5): its alternating passes, its byte offset on the drive (TinyUF2
 # takes a UF2 block anywhere: src/ghostfat.c uf2_write_block) and the child's bound in s
 INTERRUPT_PASSES, INTERRUPT_OFFSET, INTERRUPT_TIMEOUT = 25, 0x100000, 120
@@ -3591,6 +3592,11 @@ def run_task(args, board, facts, helper, workdir, task, row, files, update):
     # a transition check for the remote driver: CI's markers name a battery an older driver started without this lock
     try:
       earlier = [] if args.ci_state_root is None else hil_ci.unfinished(args.ci_state_root, board['name'])
+      # a fork's settled cleanup failure gets its .done from hil_ci.py only after its battery released this lock
+      end = time.monotonic() + CI_DONE_WAIT
+      while earlier and time.monotonic() < end:
+        time.sleep(0.2)
+        earlier = hil_ci.unfinished(args.ci_state_root, board['name'])
     except OSError as e:
       raise Refused(f'CI state root {args.ci_state_root} cannot be read: {e}')
     if earlier:

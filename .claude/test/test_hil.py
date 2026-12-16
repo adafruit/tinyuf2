@@ -3813,7 +3813,8 @@ class RunBoard(BoardRun):
       (root / 'run-3').mkdir()
       (root / 'run-3' / f'{BOARD}.started').touch()
       return real(board, *a, **kw)
-    with mock.patch.object(self.helper, 'acquire_board_lock', old_ci_started_and_died):
+    with mock.patch.object(self.helper, 'acquire_board_lock', old_ci_started_and_died), \
+         mock.patch.object(ht, 'CI_DONE_WAIT', 0.3):
       row, code, cleaned = self.run_board(lambda *a: self.fail('ran'))
     self.assertEqual((code, row['ran'], row['recoveryBlocker'], row['unfinishedAttempts'], cleaned),
                      (1, False, True, ['run-3'], []))
@@ -3822,6 +3823,16 @@ class RunBoard(BoardRun):
     self.assertEqual(ht.run_report.verdict(code, {'results': [row]}, BOARD)[0], 'blocker')
     self.helper.release_board_lock(self.helper.take_board_lock(BOARD, 'next'))
     self.assertEqual(sorted(p.name for p in (root / 'run-3').iterdir()), [f'{BOARD}.started'])   # CI's state unwritten
+
+  def test_a_done_marker_its_parent_writes_after_the_lock_is_free_lets_the_run_through(self):
+    root = self.args.ci_state_root = self.ci_state()
+    (root / 'run-3').mkdir()
+    (root / 'run-3' / f'{BOARD}.started').touch()
+    parent = threading.Timer(0.5, (root / 'run-3' / f'{BOARD}.done').touch)
+    self.addCleanup(parent.join)
+    parent.start()
+    row, code, cleaned = self.run_board(lambda bat, f, v: setattr(bat, 'touched', True))
+    self.assertEqual((code, row['pass'], cleaned, 'unfinishedAttempts' in row), (0, True, [True], False))
 
   def test_a_ci_batterys_done_marker_is_visible_before_its_lock_is_free(self):
     root = self.tmp / 'hil-state'
