@@ -61,7 +61,8 @@ if one.get("touch_done"):   # the battery's own touch before it released the boa
 if one.get("unlistable"):   # its run root left unlistable: names still open, a listing is refused
     os.chmod(os.path.dirname(run_dir), 0o300)
 print("noise", " ".join(sys.argv[1:]))
-print(json.dumps(report), flush=True)
+if not one.get("silent"):
+    print(json.dumps(report), flush=True)
 sys.exit(one.get("exit", 0 if report["pass"] else 1))
 '''
 
@@ -221,6 +222,68 @@ class Stubbed(unittest.TestCase):
     r = self.rows(later)[0]
     self.assertIn('run-1', r['detail'])
     self.assertFalse((later / BOARD).exists())   # no battery ran
+
+  def test_a_forks_settled_cleanup_failure_is_a_blocker_that_lets_the_next_run_take_the_board(self):
+    mock.patch.object(hil_ci, 'fork_record', self.fake_admit).start()
+    row = {'ran': True, 'pass': False, 'steps': [{'step': 'install', 'pass': True}], 'cleanup': dict(ENDED, survivors=[]),
+           'lock': dict(LOGGED, errors=[])}
+    failed = {'row': row, 'exit': 4, 'report': {'exitCode': 4}, 'meta': self.meta()}
+
+    def run(name, battery, *argv):
+      out = self.state / name / 'run-1'
+      with self.subTest(name):
+        self.assertEqual(self.main('--board', BOARD, *argv, battery=battery, out=out), 2)
+        self.assertEqual(self.rows(out)[0]['verdict'], 'blocker')
+      return (out / f'{BOARD}.done').exists(), hil_ci.unfinished(out.parent, BOARD)
+    self.assertEqual(run('settled', failed, '--firmware-only'), (True, []))
+    self.assertEqual(self.rows(self.state / 'settled' / 'run-1')[0]['cleanupPass'], False)
+    ok = {'row': {'ran': True, 'pass': True, 'cleanup': {'pass': True, 'state': 'blinky copied'}}}
+    self.assertEqual(self.main('--board', BOARD, battery=ok, out=self.state / 'settled' / 'run-2'), 0)
+
+    def less(d, key):
+      return {k: v for k, v in d.items() if k != key}
+
+    def cleaned(**fields):
+      return {'row': dict(row, cleanup=dict(row['cleanup'], **fields))}
+
+    def locked(**fields):
+      return {'row': dict(row, lock=dict(row['lock'], **fields))}
+    survivor, twice = [{'pid': 9, 'start': 1, 'cmd': ['mcopy']}], {'results': [dict(row, board=BOARD)] * 2, 'exitCode': 4}
+    for name, change in {
+        'another exit': {'exit': 1, 'report': {'exitCode': 1}, 'row': dict(row, steps=[])},
+        'an exit the report does not name': {'report': {}},
+        'report error': {'report': {'exitCode': 4, 'reportError': 'report not published'}},
+        'cut report': {'cut': 20}, 'interrupted': {'meta': self.meta('aborted')}, 'no termination': {'meta': {}},
+        'two rows': {'report': twice}, 'no row': {'report': {'results': [], 'exitCode': 4}},
+        'another board': {'report': {'results': [dict(row, board='other')], 'exitCode': 4}},
+        'not run': {'row': dict(row, ran=None)}, 'no cleanup': {'row': less(row, 'cleanup')},
+        'cleanup passed': cleaned(**{'pass': True}),
+        'cleanup result missing': {'row': dict(row, cleanup=less(row['cleanup'], 'pass'))},
+        'survivors': cleaned(survivors=survivor), 'survivors missing': {'row': dict(row, cleanup=ENDED)},
+        'pending': cleaned(state='pending'), 'state missing': {'row': dict(row, cleanup=less(row['cleanup'], 'state'))},
+        'receipts': cleaned(receipts=['/r']), 'cleanup holder': cleaned(holder={'pid': 9}),
+        'held after': cleaned(heldAfter=True),
+        'pending sessions': {'row': dict(row, pendingSessions=['/r'])},
+        'legacy pending': {'row': dict(row, legacyPending=['/r'])},
+        'probe users': {'row': dict(row, probeUsers=[{'pid': 5}])},
+        'recovery blocker': {'row': dict(row, recoveryBlocker=True)},
+        'build lock keeper': {'row': dict(row, buildLocksKept=[{'keeper': {'pid': 5}}])},
+        'in-process holder': {'report': {'exitCode': 4, 'heldInProcess': True}},
+        'in-process keeper': {'report': {'exitCode': 4, 'inProcessKeeper': 5}},
+        'no lock end': {'row': less(row, 'lock')}, 'unclean lock end': locked(endedCleanly=False),
+        'lock errors': locked(errors=['record not cleared']),
+        'lock errors missing': {'row': dict(row, lock=less(row['lock'], 'errors'))},
+    }.items():
+      self.assertEqual(run(name, {**failed, **change}, '--firmware-only'), (False, ['run-1']), name)
+    self.assertEqual(run('trusted', failed), (False, ['run-1']))
+    self.assertEqual(run('no report', {'row': row, 'exit': 4, 'silent': True}, '--firmware-only'), (False, ['run-1']))
+
+  def test_a_settled_cleanup_failure_before_the_battery_held_the_board_leaves_no_marker(self):
+    mock.patch.object(hil_ci, 'fork_record', self.fake_admit).start()
+    mock.patch.object(hil_ci, 'settled_cleanup_failure', return_value=True).start()
+    never = {'row': {'ran': False, 'locked': True, 'recoveryBlocker': True}, 'exit': 4}
+    self.assertEqual(self.main('--board', BOARD, '--firmware-only', battery=never), 2)
+    self.assertFalse((self.out / f'{BOARD}.started').exists() or (self.out / f'{BOARD}.done').exists())
 
   def test_a_refusals_lock_end_reaches_the_summary_and_its_detail(self):
     lock = dict(LOGGED, endedCleanly=False, failureLogged=None, describe='B: lock released, errors: record not cleared')
@@ -1029,6 +1092,7 @@ def run(bat, files, version):
 
 ht.load_helper = load_helper
 ht.record_facts = lambda record, board, workdir: json.loads(os.environ['HIL_FACTS'])
+ht.record_row = lambda *a, **k: None
 ht.admit_record = lambda *a: ({}, {'version': 'v'})
 ht.probe_busy = lambda board: []
 ht.Battery.run = run
@@ -1069,10 +1133,10 @@ class RealRunner(unittest.TestCase):
     record.write_text(json.dumps({'pass': True, 'boards': [{'board': LPC, 'status': 'ok', 'firstError': ''}]}))
     return record, True, ''
 
-  def main(self, battery, out, lock_wait):
+  def main(self, battery, out, lock_wait, *argv):
     with mock.patch.dict(os.environ, dict(self.env, HIL_BATTERY=battery)), mock.patch.object(sys, 'stdout', io.StringIO()):
       return hil_ci.main(['--roster', 'ci.json', '--out', str(out), '--board', LPC, '--lock-wait', str(lock_wait),
-                          '--hosted', str(self.tmp / 'hosted')])
+                          '--hosted', str(self.tmp / 'hosted'), *argv])
 
   def row(self, out):
     return json.loads((out / 'summary.json').read_text())['boards'][0]
@@ -1127,6 +1191,19 @@ class RealRunner(unittest.TestCase):
                      ('pass', 'found-left', 'hil_test.py', rec['pid'], False))
     self.assertTrue((later / f'{LPC}.done').exists())
     self.assertEqual((self.helper.record_state(LPC)[0], self.helper.open_cleanup_failures(LPC)), ('empty', []))
+
+  def test_a_failed_cleanup_of_a_forks_run_leaves_the_board_to_the_next_run_and_a_trusted_ones_does_not(self):
+    mock.patch.object(hil_ci, 'fork_record', self.admit).start()
+    for name, argv, later in (('fork', ['--firmware-only'], 0), ('trusted', [], 2)):
+      with self.subTest(name):
+        state = self.tmp / name
+        self.assertEqual(self.main('pass', state / 'run-1', 0, '--fail-at', 'cleanup', *argv), 2)
+        row = self.row(state / 'run-1')
+        self.assertEqual((row['verdict'], row['cleanupPass'], row['exit']), ('blocker', False, 4))
+        self.assertEqual(len(self.helper.open_cleanup_failures(LPC)), 1)
+        self.assertEqual(hil_ci.unfinished(state, LPC), [] if argv else ['run-1'])
+        self.assertEqual(self.main('pass', state / 'run-2', 0), later)
+    self.assertEqual(self.row(self.tmp / 'fork' / 'run-2')['previousCleanupFailure']['how'], 'ended-failed')
 
   def test_a_ci_battery_waiting_on_the_board_is_not_unfinished_to_a_runner_that_takes_it_meanwhile(self):
     tries, ended = self.tmp / 'tries', {}

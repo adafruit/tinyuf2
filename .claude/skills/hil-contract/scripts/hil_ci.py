@@ -15,8 +15,9 @@ record, each board's run directory (`hil_test.py run --run-root`: its report, hi
 `<board>.started` / `<board>.done` markers go there; the battery touches `.started` once it holds the board
 (`run --started-marker`) and `.done` before it releases it (`run --done-marker`), so whoever takes the lock meanwhile
 never sees a waiting battery started, and whoever takes it next sees it finished. A `.started` without its `.done` in
-any earlier run is a run that ended without a report or with a blocker, a failed cleanup among them (SKILL.md
-Recovery): that board is a blocker here until recovery removes the marker, though its lock ended with that run. Runs
+any earlier run is a run that ended without a report or with a blocker, a failed cleanup among them but for a
+firmware-only run's settled one (settled_cleanup_failure; SKILL.md Recovery): that board is a blocker here until
+recovery removes the marker, though its lock ended with that run. Runs
 older than PRUNE_DAYS with every marker done are removed; one with a marker left is kept, whatever its age. Each
 battery's report pair is prepared for the upload (prepare()), and summary.json carries the shared run rules'
 `sharedVerdict` beside each native `verdict`, which alone decides the exit, each battery's `steps`, `cleanupPass` (null
@@ -295,6 +296,26 @@ def withhold(where, why, usable):
   return unsafe
 
 
+def settled_cleanup_failure(code, report, board):
+  """Whether a battery's report shows that its cleanup failed and nothing of the run is left: exit 4, published and
+  uninterrupted, the board's one row with an explicitly empty survivor list, no session, receipt, probe user, holder
+  or build-lock keeper, and the board's lock ended cleanly. A field that is missing shows nothing."""
+  try:
+    row, = report['results']
+    cleanup, lock = row['cleanup'], row['lock']
+    published = json.loads(Path(report['reportPath']).read_text())
+    left = [d.get(k) for d, keys in ((report, ('reportError', 'inProcessKeeper', 'heldInProcess')),
+                                     (row, ('pendingSessions', 'legacyPending', 'probeUsers', 'recoveryBlocker',
+                                            'buildLocksKept')),
+                                     (cleanup, ('receipts', 'heldAfter', 'holder'))) for k in keys]
+    return (code == report['exitCode'] == 4 and published['_hil']['termination'] == 'completed' and
+            row['board'] == board and row['ran'] is True and cleanup['pass'] is False and cleanup['survivors'] == [] and
+            cleanup['state'] in ('unknown', 'untouched') and lock['endedCleanly'] is True and lock['errors'] == [] and
+            not any(left))
+  except (OSError, ValueError, LookupError, TypeError, AttributeError):
+    return False
+
+
 def run_board(board, roster, out, state, lock_wait, hosted, fail_at=None, markers=True, firmware_only=False):
   """One board's row: CI's markers under `state`, the record admitted from `hosted` (the directory of hosted builds,
   one <board> each), the battery, its verdict and its prepared report pair. `markers` false is a remote driver's:
@@ -322,7 +343,9 @@ def run_board(board, roster, out, state, lock_wait, hosted, fail_at=None, marker
                          firmware_only)
   run_s = round(time.monotonic() - t0)
   v, detail = run_report.verdict(code, report, board)
-  if done is not None and v == 'blocker':   # the battery's own touch stands only where this verdict agrees
+  # a fork's firmware can fail its own cleanup: the next run may take the board, its battery installing TinyUF2 first
+  open_marker = v == 'blocker' and not (firmware_only and settled_cleanup_failure(code, report, board))
+  if done is not None and open_marker:   # the battery's own touch stands only where this verdict agrees
     done.unlink(missing_ok=True)
   elif done is not None and started.exists():   # a battery that never held the board leaves no marker
     done.touch()
