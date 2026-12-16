@@ -28,6 +28,7 @@ jobs:
       pull-requests: read
     outputs:
       number: ${{ steps.resolve.outputs.number }}
+      by-title: ${{ steps.resolve.outputs.by-title }}
       boards: ${{ steps.boards.outputs.boards }}
     steps:
       - uses: actions/checkout@v4
@@ -58,6 +59,7 @@ jobs:
             num=$(jq -r 'select(.state == "open" and .base.repo.full_name == env.GITHUB_REPOSITORY and
                                 .head.repo.full_name == env.HEAD_REPO and .head.ref == env.HEAD_BRANCH and
                                 .head.sha == env.HEAD_SHA) | .number' <<< "$pr")
+            echo "by-title=true" >> "$GITHUB_OUTPUT"
           fi
           echo "number=$num" >> "$GITHUB_OUTPUT"
 
@@ -172,6 +174,7 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       PR: ${{ needs.plan.outputs.number }}
+      BY_TITLE: ${{ needs.plan.outputs.by-title }}
       RUN_ID: ${{ github.event.workflow_run.id }}
       RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
       RUN_URL: ${{ github.event.workflow_run.html_url }}
@@ -219,13 +222,16 @@ jobs:
             --run-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$attempt" \
             --run-id "$GITHUB_RUN_ID" --attempt "$attempt" --out "$RUNNER_TEMP/comment.md"
 
-      # freshness is the fork's HIL run's: a newer push, run or attempt of this PR reports instead; its runs are told
-      # from those of a PR sharing its head by hil.yml's run-name, so a fork that changes that name gets no report
+      # freshness is the fork's HIL run's: a newer push, run or attempt of this PR reports instead. Its runs are those of
+      # its head repository, branch and commit, whatever the fork names them; only where plan took the number from that
+      # name, PRs sharing the head, are they told apart by it
       - name: Post the report
         run: |
+          named=()
+          if [ "$BY_TITLE" = true ]; then named=(--run-name "HIL PR #$PR"); fi
           if why=$(python3 "$G" post --repo "$GITHUB_REPOSITORY" --pr "$PR" --header hil-report \
                      --body-file "$RUNNER_TEMP/comment.md" --run-id "$RUN_ID" --attempt "$RUN_ATTEMPT" \
-                     --head-sha "$HEAD_SHA" --workflow hil.yml --run-name "HIL PR #$PR" 2>&1); then
+                     --head-sha "$HEAD_SHA" --workflow hil.yml "${named[@]}" 2>&1); then
             echo "$why"
           else
             code=$?

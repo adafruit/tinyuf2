@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS = ROOT / '.claude' / 'skills' / 'hil-contract' / 'scripts'
 sys.path.insert(0, str(SCRIPTS))
 import hil_comment as hc  # noqa: E402
+import hil_test as ht  # noqa: E402
 
 META = {'roster': 'ci.json', 'head': '4f1c2e9aaaaaaaaa', 'tested': '8a7d3b0bbbbbbbbb',
         'runUrl': 'https://github.com/o/r/actions/runs/39512345678/attempts/1', 'runId': '39512345678', 'attempt': '1'}
@@ -217,15 +218,34 @@ class Render(unittest.TestCase):
     meta = FORK
     text = hc.render({'boards': [row('b')]}, selection(), meta)
     self.assertIn('· [build](https://x/runs/9) · [run ', text)
-    self.assertIn(f'tested with the default branch\'s harness (`{META["tested"][:7]}`).', text)
-    self.assertNotIn('Not exercised', text)
-    text = hc.render(None, selection(), dict(meta, changed=['test/hil/ci.json', 'src/a.c', '.github/workflows/hil.yml']))
-    self.assertIn('Not exercised on the rig, changed by this pull request: `test/hil/ci.json`, '
-                  '`.github/workflows/hil.yml`.', text)
+    note = f'From a fork: the rig takes only its firmware, with the default branch\'s harness (`{META["tested"][:7]}`).'
+    self.assertIn(f'\n{note}\n', text)
+    self.assertIn(f'\n{note}\n', hc.render(None, selection(0), meta))   # true with no board run too
+    harness = ['test/hil/ci.json', '.github/workflows/hil.yml', '.github/workflows/build.yml', 'lib/uf2',
+               '.github/actions/setup_toolchain/toolchain.json']
+    esp = ['ports/espressif/partitions-4MB.csv', 'ports/espressif/boards/b/sdkconfig']
+    own = ['src/a.c', 'lib/tinyusb', '.github/workflows/label.yml', 'ports/espressif/boards/b/README.md',
+           'ports/stm32f4/boards/b/board.h']
+    text = hc.render(None, selection(), dict(meta, changed=[*own, *harness, *esp]))
+    self.assertIn(f'{note} ⚠️ The rig takes the default branch\'s copy of these, not this pull request\'s: '
+                  f'{", ".join(f"`{f}`" for f in harness)}. ⚠️ An Espressif board\'s firmware is built from this pull '
+                  'request\'s copy of these, but the rig checks it against the default branch\'s: '
+                  f'{", ".join(f"`{f}`" for f in esp)}.\n', text)
     self.assertIn('could not be read', hc.render(None, selection(), dict(meta, changed=None)))
     self.assertNotIn('no board ran', text := hc.render(None, selection(0, full=True), meta))
     self.assertIn("_The fork's run selected 0 boards._", text)
     self.assertIn("_The fork's run selected 2 boards._", hc.render(None, selection(2, full=True), meta))
+
+  def test_every_source_of_an_espressif_boards_facts_is_one_the_report_names(self):
+    board, read, real = 'espressif_esp32s3_devkitc_1', set(), Path.read_text
+
+    def read_text(path, *a, **kw):
+      read.add(path.relative_to(ROOT).as_posix())
+      return real(path, *a, **kw)
+    with mock.patch.object(Path, 'read_text', read_text):
+      ht.esp_source_facts({'name': board, 'port': 'espressif', 'device': 'esp32s3'})
+    self.assertIn(f'ports/espressif/boards/{board}/board.h', read)
+    self.assertEqual([f for f in sorted(read) if not hc.ESP_FACTS.fullmatch(f)], [])
 
   def test_a_forks_boards_the_rig_does_not_take_are_reported_as_not_run(self):
     sel = {'boards': ['stm32f407disco', 'max32666fthr', 'metro_m4_express', '[x](y)'],
@@ -374,13 +394,19 @@ class Cli(unittest.TestCase):
     self.assertEqual(self.post_step(2, 'unknown: gh api graphql: HTTP 502')[::2],
                      (2, '::error title=HIL report not posted::unknown: gh api graphql: HTTP 502\n'))
 
-  def test_a_forks_post_is_for_this_prs_runs_alone(self):
-    code, _, _, argv = self.g_step('Post the report', 0, 'created https://c/1', flow='hil_comment.yml', RUN_ID='9',
-                                   RUN_ATTEMPT='2', RUNNER_TEMP='/t')
-    self.assertEqual((code, argv[0]), (0, 'post'))
-    self.assertEqual(dict(zip(argv[1::2], argv[2::2])), {
-      '--repo': 'o/r', '--pr': '5', '--header': 'hil-report', '--body-file': '/t/comment.md', '--run-id': '9',
-      '--attempt': '2', '--head-sha': 'a' * 40, '--workflow': 'hil.yml', '--run-name': RUN_NAME.format(5)})
+  def test_a_forks_post_is_for_its_heads_runs_by_name_only_where_prs_share_the_head(self):
+    """The fork chooses its runs' names: one it renames must not leave an earlier report showing."""
+    for by_title, name in (('', {}), ('true', {'--run-name': RUN_NAME.format(5)})):
+      with self.subTest(by_title=by_title):
+        code, _, _, argv = self.g_step('Post the report', 0, 'created https://c/1', flow='hil_comment.yml', RUN_ID='9',
+                                       RUN_ATTEMPT='2', RUNNER_TEMP='/t', BY_TITLE=by_title)
+        self.assertEqual((code, argv[0]), (0, 'post'))
+        self.assertEqual(dict(zip(argv[1::2], argv[2::2])), {
+          '--repo': 'o/r', '--pr': '5', '--header': 'hil-report', '--body-file': '/t/comment.md', '--run-id': '9',
+          '--attempt': '2', '--head-sha': 'a' * 40, '--workflow': 'hil.yml', **name})
+    text = (ROOT / '.github' / 'workflows' / 'hil_comment.yml').read_text()
+    self.assertIn('      by-title: ${{ steps.resolve.outputs.by-title }}\n', text)
+    self.assertIn('      BY_TITLE: ${{ needs.plan.outputs.by-title }}\n', text)
 
   def test_a_forks_run_name_picks_its_pr_only_where_the_lookup_finds_none_and_the_head_is_its_own(self):
     pr = {'number': 8, 'state': 'open', 'base': {'repo': {'full_name': 'o/r'}},
@@ -408,7 +434,8 @@ class Cli(unittest.TestCase):
           "Resolve the PR from the run's metadata", 0, found, flow='hil_comment.yml', HEAD_BRANCH='b', HEAD_REPO='f/r',
           PRS_JSON='[]', TITLE=title, PR_JSON=json.dumps(doc) if doc else '', ASKED=str(asked),
           PATH=f'{self.tmp}:{os.environ["PATH"]}')
-        self.assertEqual((code, output), want)
+        # the post matches runs by name only for a number the name gave
+        self.assertEqual((code, output), (want[0], ('by-title=true\n' if calls and not code else '') + want[1]))
         self.assertEqual(asked.read_text(), 'api repos/o/r/pulls/8\n' * calls)
 
   def test_the_rig_artifact_is_the_rig_jobs_attempts_and_fresh_checks_this_one(self):

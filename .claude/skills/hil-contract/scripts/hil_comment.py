@@ -18,6 +18,7 @@ the bootstrap selects (agentrc.py).
 import argparse
 import functools
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -34,7 +35,12 @@ KINDS = (('passed', '✅'), ('failed', '❌'), ('blocked', '⛔'), ('not run', '
 LEGEND = "✅ passed · ❌ failed · blank not run · — not in this board's run · run time includes lock wait and blinky"
 GH_PR_COMMENT = 'skills/hil/scripts/gh_pr_comment.py'
 # the default branch's, whatever a fork's PR changes in them
-HARNESS = ('.claude/skills/hil-contract/scripts/', '.claude/skills/build/scripts/', '.github/workflows/hil', 'test/hil/')
+HARNESS = ('.claude/skills/hil-contract/scripts/', '.claude/skills/build/scripts/', '.github/workflows/hil',
+           '.github/workflows/build.yml', '.github/actions/setup_toolchain/', 'lib/uf2', 'test/hil/')
+# what hil_test.py's esp_source_facts reads of the default branch, and the fork's build of the fork
+ESP_FACTS = re.compile(r'ports/espressif/(partitions-[^/]+\.csv|family\.cmake|boards/board_flash\.c|'
+                       r'boards/[^/]+/(board\.h|board\.cmake|sdkconfig)|bootloader_components/main/bootloader_start\.c)|'
+                       r'apps/dfu_runtime/src/usb_descriptors\.c')
 
 
 @functools.cache
@@ -146,15 +152,19 @@ def uncovered(selection):
 
 
 def fork_note(harness, changed):
-  """What a fork's report says of the harness: whose it was, and the PR's changes to it, which did not run (`changed`
-  None: not known)."""
-  text = f'From a fork: its firmware, tested with the default branch\'s harness (`{harness[:7]}`).'
-  own = [f for f in changed or () if f.startswith(HARNESS)]
+  """What a fork's report says of the harness, true whether or not a board ran: whose it is, and the PR's changes to it
+  and to the sources of an Espressif board's facts, which the rig does not take (`changed` None: not known)."""
+  text = f'From a fork: the rig takes only its firmware, with the default branch\'s harness (`{harness[:7]}`).'
   if changed is None:
-    text += ' ⚠️ Whether this pull request changes that harness could not be read.'
-  elif own:
-    more = f' and {len(own) - 5} more' if len(own) > 5 else ''
-    text += f' ⚠️ Not exercised on the rig, changed by this pull request: {", ".join(map(literal, own[:5]))}{more}.'
+    return [f'{text} ⚠️ Whether this pull request changes what the rig takes from the default branch could not be read.', '']
+  for what, files in (
+      ('The rig takes the default branch\'s copy of these, not this pull request\'s',
+       [f for f in changed if f.startswith(HARNESS)]),
+      ('An Espressif board\'s firmware is built from this pull request\'s copy of these, but the rig checks it against '
+       'the default branch\'s', [f for f in changed if ESP_FACTS.fullmatch(f)])):
+    if files:
+      more = f' and {len(files) - 5} more' if len(files) > 5 else ''
+      text += f' ⚠️ {what}: {", ".join(map(literal, files[:5]))}{more}.'
   return [text, '']
 
 
