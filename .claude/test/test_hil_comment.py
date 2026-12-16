@@ -412,35 +412,49 @@ class Cli(unittest.TestCase):
     self.assertIn('      by-title: ${{ steps.resolve.outputs.by-title }}\n', text)
     self.assertIn('      BY_TITLE: ${{ needs.plan.outputs.by-title }}\n', text)
 
-  def test_a_forks_run_name_picks_its_pr_only_where_the_lookup_finds_none_and_the_head_is_its_own(self):
+  def test_a_forks_run_name_picks_its_pr_only_where_prs_open_or_closed_share_the_head(self):
     pr = {'number': 8, 'state': 'open', 'base': {'repo': {'full_name': 'o/r'}},
           'head': {'ref': 'b', 'sha': 'a' * 40, 'repo': {'full_name': 'f/r'}}}
     gh, asked = self.tmp / 'gh', self.tmp / 'asked'
-    gh.write_text('#!/bin/sh\necho "$*" >> "$ASKED"\n[ -n "$PR_JSON" ] || exit 1\necho "$PR_JSON"\n')
+    gh.write_text('#!/bin/sh\necho "$*" >> "$ASKED"\ncase "$*" in\n'
+                  '*state=all*) printf "%s" "$PRS"; exit "$PRS_EXIT";;\nesac\n'
+                  '[ -n "$PR_JSON" ] || exit 1\necho "$PR_JSON"\n')
     gh.chmod(0o755)
     head = pr['head']
-    for what, found, title, doc, want, calls in (
-        ('one PR', '5', 'HIL PR #8', pr, (0, 'number=5\n'), 0),
-        ('several', '', 'HIL PR #8', pr, (0, 'number=8\n'), 1),
-        ('no run-name', '', 'HIL', pr, (0, 'number=\n'), 0),
-        ('another form', '', 'HIL PR #8/files', pr, (0, 'number=\n'), 0),
-        ('a script', '', 'HIL PR #$(id)', pr, (0, 'number=\n'), 0),
-        ('closed', '', 'HIL PR #8', dict(pr, state='closed'), (0, 'number=\n'), 1),
-        ('another base', '', 'HIL PR #8', dict(pr, base={'repo': {'full_name': 'x/r'}}), (0, 'number=\n'), 1),
-        ('another branch', '', 'HIL PR #8', dict(pr, head=dict(head, ref='c')), (0, 'number=\n'), 1),
-        ('another commit', '', 'HIL PR #8', dict(pr, head=dict(head, sha='c' * 40)), (0, 'number=\n'), 1),
-        ('another repo', '', 'HIL PR #8', dict(pr, head=dict(head, repo={'full_name': 'g/r'})), (0, 'number=\n'), 1),
-        ('a deleted repo', '', 'HIL PR #8', dict(pr, head=dict(head, repo=None)), (0, 'number=\n'), 1),
-        ('no answer', '', 'HIL PR #8', None, (1, ''), 1)):
+    closed = dict(pr, number=5, state='closed')
+    both = [[pr], [closed]]   # over pages
+    others = [[pr, *(dict(closed, head=dict(head, **o)) for o in ({'sha': 'c' * 40}, {'repo': {'full_name': 'f/r2'}},
+                                                                 {'repo': None}))]]
+    count = 'api --paginate -X GET repos/o/r/pulls -f state=all -f per_page=100 -f head=f:b\n'
+    for what, found, prs, title, doc, want, asks in (
+        ('one PR, a foreign name', '8', [[pr]], 'HIL PR #5', closed, (0, 'number=8\n'), None),
+        ('others of its branch name', '8', others, 'HIL PR #5', closed, (0, 'number=8\n'), None),
+        ('no PR', '', [[]], 'HIL PR #8', pr, (0, 'number=\n'), None),
+        ('several open', '', both, 'HIL PR #8', pr, (0, 'number=8\n'), 8),
+        ("a closed sibling, the open one's name", '8', both, 'HIL PR #8', pr, (0, 'number=8\n'), 8),
+        ("a closed sibling's name", '8', both, 'HIL PR #5', closed, (0, 'number=\n'), 5),
+        ('no run-name', '8', both, 'HIL', pr, (0, 'number=\n'), None),
+        ('another form', '8', both, 'HIL PR #8/files', pr, (0, 'number=\n'), None),
+        ('a script', '8', both, 'HIL PR #$(id)', pr, (0, 'number=\n'), None),
+        ('another base', '8', both, 'HIL PR #8', dict(pr, base={'repo': {'full_name': 'x/r'}}), (0, 'number=\n'), 8),
+        ('another branch', '8', both, 'HIL PR #8', dict(pr, head=dict(head, ref='c')), (0, 'number=\n'), 8),
+        ('another commit', '8', both, 'HIL PR #8', dict(pr, head=dict(head, sha='c' * 40)), (0, 'number=\n'), 8),
+        ('another repo', '8', both, 'HIL PR #8', dict(pr, head=dict(head, repo={'full_name': 'g/r'})),
+         (0, 'number=\n'), 8),
+        ('a deleted repo', '8', both, 'HIL PR #8', dict(pr, head=dict(head, repo=None)), (0, 'number=\n'), 8),
+        ('no answer', '8', both, 'HIL PR #8', None, (1, ''), 8),
+        ('a failed count', '8', None, 'HIL PR #8', pr, (1, ''), None)):
       with self.subTest(what):
         asked.write_text('')
         code, output, _, _ = self.g_step(
           "Resolve the PR from the run's metadata", 0, found, flow='hil_comment.yml', HEAD_BRANCH='b', HEAD_REPO='f/r',
           PRS_JSON='[]', TITLE=title, PR_JSON=json.dumps(doc) if doc else '', ASKED=str(asked),
+          PRS=''.join(map(json.dumps, prs or [[pr]])), PRS_EXIT='0' if prs else '1',   # fails after a page
           PATH=f'{self.tmp}:{os.environ["PATH"]}')
-        # the post matches runs by name only for a number the name gave
-        self.assertEqual((code, output), (want[0], ('by-title=true\n' if calls and not code else '') + want[1]))
-        self.assertEqual(asked.read_text(), 'api repos/o/r/pulls/8\n' * calls)
+        # the post matches runs by name only where PRs share the head
+        shared = 'by-title=true\n' if prs is both else ''
+        self.assertEqual((code, output), (want[0], shared + want[1]))
+        self.assertEqual(asked.read_text(), count + (f'api repos/o/r/pulls/{asks}\n' if asks else ''))
 
   def test_only_the_newest_build_of_each_planned_board_reaches_a_forks_rig_job(self):
     """download-artifact logs each name it matches, and the runner takes a `##[command]` in it."""
