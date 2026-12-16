@@ -478,7 +478,7 @@ class Hosted(unittest.TestCase):
   def test_a_killed_admission_leaves_its_stderr_and_no_work_directory(self):
     board = 'stm32h743nucleo'
     mock.patch.object(ht, 'check_flasher').start()
-    mock.patch.object(ht.shutil, 'which', return_value='/usr/bin/mcopy').start()
+    mock.patch.object(ht, 'prove_confinement').start()
     self.fork_images(board)
     self.out.mkdir()
 
