@@ -45,6 +45,9 @@ if "--started-marker" in sys.argv and not one["row"].get("locked"):   # the batt
 run_dir = os.path.join(sys.argv[sys.argv.index("--run-root") + 1], "run-1")
 os.makedirs(run_dir)
 open(os.path.join(run_dir, "hil.log"), "w").write("log\\n")
+for copies in ("facts", "record"):   # the runner's own copies of the admitted files
+    os.makedirs(os.path.join(run_dir, copies, "apps"))
+    open(os.path.join(run_dir, copies, "apps", "blinky.uf2"), "w").write("image")
 report = {"pass": one["row"].get("pass", False), "caveat": "", "results": [dict(board=sys.argv[sys.argv.index("-b") + 1], **one["row"])],
           "reportPath": os.path.join(run_dir, "hil_report.json")}
 report.update(one.get("report", {}))
@@ -58,7 +61,8 @@ if one.get("touch_done"):   # the battery's own touch before it released the boa
 if one.get("unlistable"):   # its run root left unlistable: names still open, a listing is refused
     os.chmod(os.path.dirname(run_dir), 0o300)
 print("noise", " ".join(sys.argv[1:]))
-print(json.dumps(report), flush=True)
+if not one.get("silent"):
+    print(json.dumps(report), flush=True)
 sys.exit(one.get("exit", 0 if report["pass"] else 1))
 '''
 
@@ -218,6 +222,59 @@ class Stubbed(unittest.TestCase):
     r = self.rows(later)[0]
     self.assertIn('run-1', r['detail'])
     self.assertFalse((later / BOARD).exists())   # no battery ran
+
+  def test_a_forks_settled_cleanup_failure_is_a_blocker_that_lets_the_next_run_take_the_board(self):
+    mock.patch.object(hil_ci, 'fork_record', self.fake_admit).start()
+    row = {'ran': True, 'pass': False, 'steps': [{'step': 'install', 'pass': True}], 'cleanup': dict(ENDED, survivors=[]),
+           'lock': dict(LOGGED, errors=[])}
+    failed = {'row': row, 'exit': 4, 'report': {'exitCode': 4}, 'meta': self.meta()}
+
+    def run(name, battery, *argv):
+      out = self.state / name / 'run-1'
+      with self.subTest(name):
+        self.assertEqual(self.main('--board', BOARD, *argv, battery=battery, out=out), 2)
+        self.assertEqual(self.rows(out)[0]['verdict'], 'blocker')
+      return (out / f'{BOARD}.done').exists(), hil_ci.unfinished(out.parent, BOARD)
+    self.assertEqual(run('settled', failed, '--firmware-only'), (True, []))
+    self.assertEqual(self.rows(self.state / 'settled' / 'run-1')[0]['cleanupPass'], False)
+    ok = {'row': {'ran': True, 'pass': True, 'cleanup': {'pass': True, 'state': 'blinky copied'}}}
+    self.assertEqual(self.main('--board', BOARD, battery=ok, out=self.state / 'settled' / 'run-2'), 0)
+
+    def less(d, key):
+      return {k: v for k, v in d.items() if k != key}
+
+    def cleaned(**fields):
+      return {'row': dict(row, cleanup=dict(row['cleanup'], **fields))}
+
+    def locked(**fields):
+      return {'row': dict(row, lock=dict(row['lock'], **fields))}
+    survivor, twice = [{'pid': 9, 'start': 1, 'cmd': ['mcopy']}], {'results': [dict(row, board=BOARD)] * 2, 'exitCode': 4}
+    for name, change in {
+        'another exit': {'exit': 1, 'report': {'exitCode': 1}, 'row': dict(row, steps=[])},
+        'an exit the report does not name': {'report': {}},
+        'report error': {'report': {'exitCode': 4, 'reportError': 'report not published'}},
+        'cut report': {'cut': 20}, 'interrupted': {'meta': self.meta('aborted')}, 'no termination': {'meta': {}},
+        'two rows': {'report': twice}, 'no row': {'report': {'results': [], 'exitCode': 4}},
+        'another board': {'report': {'results': [dict(row, board='other')], 'exitCode': 4}},
+        'not run': {'row': dict(row, ran=None)}, 'no cleanup': {'row': less(row, 'cleanup')},
+        'cleanup passed': cleaned(**{'pass': True}),
+        'cleanup result missing': {'row': dict(row, cleanup=less(row['cleanup'], 'pass'))},
+        'survivors': cleaned(survivors=survivor), 'survivors missing': {'row': dict(row, cleanup=ENDED)},
+        'pending': cleaned(state='pending'), 'state missing': {'row': dict(row, cleanup=less(row['cleanup'], 'state'))},
+        'receipts': cleaned(receipts=['/r']),
+        'pending sessions': {'row': dict(row, pendingSessions=['/r'])},
+        'legacy pending': {'row': dict(row, legacyPending=['/r'])},
+        'probe users': {'row': dict(row, probeUsers=[{'pid': 5}])},
+        'recovery blocker': {'row': dict(row, recoveryBlocker=True)},
+        'build lock keeper': {'row': dict(row, buildLocksKept=[{'keeper': {'pid': 5}}])},
+        'in-process keeper': {'report': {'exitCode': 4, 'inProcessKeeper': 5}},
+        'no lock end': {'row': less(row, 'lock')}, 'unclean lock end': locked(endedCleanly=False),
+        'lock errors': locked(errors=['record not cleared']),
+        'lock errors missing': {'row': dict(row, lock=less(row['lock'], 'errors'))},
+    }.items():
+      self.assertEqual(run(name, {**failed, **change}, '--firmware-only'), (False, ['run-1']), name)
+    self.assertEqual(run('trusted', failed), (False, ['run-1']))
+    self.assertEqual(run('no report', {'row': row, 'exit': 4, 'silent': True}, '--firmware-only'), (False, ['run-1']))
 
   def test_a_refusals_lock_end_reaches_the_summary_and_its_detail(self):
     lock = dict(LOGGED, endedCleanly=False, failureLogged=None, describe='B: lock released, errors: record not cleared')
@@ -428,7 +485,7 @@ class Stubbed(unittest.TestCase):
     body = re.search(r'\n        id: views\n(?:        .*\n)*?        run: \|\n((?:          .*\n)+)', text).group(1)
     output = self.tmp / 'github-output'
     output.write_text('')
-    subprocess.run(['bash', '--noprofile', '--norc', '-eo', 'pipefail', '-c', textwrap.dedent(body)], check=True,
+    subprocess.run(['bash', '-e', '-c', textwrap.dedent(body)], check=True,
                    env=dict(os.environ, HIL_OUT=str(out), GITHUB_OUTPUT=str(output)))
     return dict(ln.split('=', 1) for ln in output.read_text().splitlines())['exclude']
 
@@ -468,9 +525,9 @@ class Stubbed(unittest.TestCase):
     for what, battery, patch, shared in (
         ('a pass', {'row': passed, 'meta': self.meta()}, contextlib.nullcontext(), ''),
         ('a pass under a run caveat', {'row': passed, 'report': {'caveat': 'probe | unverified'}, 'meta': self.meta()},
-         contextlib.nullcontext(), 'blocker: run caveat denies a pass: probe / unverified'),
+         contextlib.nullcontext(), '`blocker: run caveat denies a pass: probe / unverified`'),
         ('an unprepared report', {'row': passed}, mock.patch.object(hil_ci, 'REPORT_CORE', 'skills/hil/scripts/missing.py'),
-         'blocker: report not prepared')):
+         '`blocker: report not prepared')):
       with self.subTest(what), patch, mock.patch.dict(os.environ, {'GITHUB_STEP_SUMMARY': str(step_summary)}):
         step_summary.write_text('')
         out = self.state / what.replace(' ', '-')
@@ -489,8 +546,19 @@ class Stubbed(unittest.TestCase):
     blocked = {'board': BOARD, 'verdict': 'blocker', 'detail': 'held', 'sharedVerdict': 'blocker'}
     lines = hil_ci.summary([dict(blocked, sharedDetail='run aborted: held'),
                             dict(blocked, sharedDetail='report not prepared: OSError: x')], 'ci.json').splitlines()
-    self.assertEqual(lines[-2:], [f'| {BOARD} | blocker | held |  |',   # the same verdict: nothing more to show
-                                  f'| {BOARD} | blocker | held | blocker: report not prepared: OSError: x |'])
+    self.assertEqual(lines[-2:], [f'| {BOARD} | blocker | `held` |  |',   # the same verdict: nothing more to show
+                                  f'| {BOARD} | blocker | `held` | `blocker: report not prepared: OSError: x` |'])
+
+  def test_no_text_of_a_forks_record_renders_in_the_summary(self):
+    for detail, shown in (('![x](https://e.invalid/p.svg) [l](https://e.invalid) a|b\n<img src=x>',
+                           '`![x](https://e.invalid/p.svg) [l](https://e.invalid) a/b <img src=x>`'),
+                          ('`` ![x](y) `', "`'' ![x](y) '`"),   # no backtick of its own closes the span
+                          # the runner reads this command anywhere in a line of the job's stdout
+                          ('x ##[error]y ###[add-mask]z', '`x ## [error]y ### [add-mask]z`')):
+      with self.subTest(detail):
+        r = {'board': BOARD, 'verdict': 'not-run', 'detail': detail, 'sharedVerdict': 'blocker', 'sharedDetail': 'a`b'}
+        self.assertEqual(hil_ci.summary([r], 'ci.json').splitlines()[-1],
+                         f'| {BOARD} | not-run | {shown} | `blocker: a\'b` |')
 
   def test_a_run_without_a_report_is_a_blocker(self):
     self.assertEqual(run_report.verdict(137, None, BOARD)[0], 'blocker')
@@ -573,6 +641,39 @@ class Stubbed(unittest.TestCase):
       self.main('--board', BOARD, 'frdm_k64f')
     with self.assertRaises(SystemExit), mock.patch.object(sys, 'stderr', io.StringIO()):
       self.main('--board', BOARD, '--fail-at', 'rm-rf')
+
+  def test_a_board_whose_other_users_keep_its_bootloader_is_refused_a_forks_build(self):
+    kept = hil_ci.KEPT_BOOTLOADER[0]
+    self.roster.write_text(json.dumps({'boards': [{'name': kept}]}))
+    self.admit_ok = False
+    with mock.patch.object(sys, 'stderr', io.StringIO()), self.assertRaises(SystemExit) as e:
+      self.main('--board', kept, '--firmware-only')
+    self.assertEqual(e.exception.code, 2)
+    self.assertFalse(self.out.exists())
+    self.assertEqual(self.main('--board', kept), 1)   # this repository's own build reaches its admission
+    self.assertEqual([a[0] for a in self.admitted], [kept])
+
+  def test_a_forks_image_copies_go_with_its_battery_unless_the_board_is_left_for_recovery(self):
+    clean, failed = {'pass': True, 'state': 'blinky copied'}, {'pass': False, 'state': 'unknown'}
+    passed = {'row': {'ran': True, 'pass': True, 'cleanup': clean}}
+    for what, argv, battery, code, kept in (
+        ('pass', ['--firmware-only'], passed, 0, False),
+        ('fail', ['--firmware-only'], {'row': {'ran': True, 'pass': False, 'cleanup': clean,
+                                               'steps': [{'step': 'dfu', 'pass': False, 'detail': 'x'}]}}, 1, False),
+        ('not-run', ['--firmware-only'], {'row': {'ran': False, 'locked': True, 'recoveryBlocker': False}}, 1, False),
+        # a blocker that never held the board leaves no marker, so nothing stops the next run from adding its own
+        ('blocker-unheld', ['--firmware-only'], {'row': {'ran': False, 'locked': True, 'recoveryBlocker': True}}, 2, False),
+        ('trusted', [], passed, 0, True),
+        ('blocker', ['--firmware-only'], {'row': {'ran': True, 'pass': False, 'cleanup': failed}, 'exit': 4}, 2, True)):
+      with self.subTest(what), mock.patch.object(hil_ci, 'fork_record', self.fake_admit):
+        out = self.state / what
+        self.assertEqual(self.main('--board', BOARD, *argv, battery=battery, out=out), code)
+        run = out / BOARD / 'run-1'
+        self.assertEqual([(run / d).exists() for d in ('facts', 'record')], [kept, kept])
+        for f in (run / 'hil.log', run / 'hil_report.json', out / BOARD / 'stdout.txt', out / f'{BOARD}.build.json'):
+          self.assertTrue(f.is_file(), f)
+        started, done = ((out / f'{BOARD}.{m}').exists() for m in ('started', 'done'))
+        self.assertEqual(started and not done, what == 'blocker')
 
   def test_the_fail_at_steps_are_the_runners(self):
     self.assertEqual(hil_ci.STEPS, (*ht.STEPS['esp'], 'cleanup'))
@@ -701,6 +802,24 @@ class Stubbed(unittest.TestCase):
     with self.assertRaises(SystemExit), mock.patch.object(sys, 'stderr', io.StringIO()):
       hil_ci.main(['--roster', 'ci.json', '--out', str(self.out), '--board', BOARD])   # the rig never builds
 
+  def test_relative_directories_are_the_callers_for_the_admission_child_too(self):
+    (self.tmp / 'hil_hosted.py').write_text(textwrap.dedent('''
+      import json, sys
+      from pathlib import Path
+      artifact, out = (Path(sys.argv[sys.argv.index(a) + 1]) for a in ('--artifact', '--out'))
+      ok = artifact.is_dir() and out.is_dir()
+      if ok:
+        (out / f'{artifact.name}.build.json').write_text('{}')
+      print(json.dumps({'pass': ok, 'error': f'{artifact}: no such artifact'}))
+    '''))
+    caller = self.tmp / 'caller'
+    (caller / 'hosted' / BOARD).mkdir(parents=True)
+    with mock.patch.object(hil_ci, 'HIL_HOSTED', self.tmp / 'hil_hosted.py'), contextlib.chdir(caller):
+      code = self.main('--board', BOARD, '--firmware-only', '--hosted', 'hosted', out=Path('state/run-1'),
+                       battery={'row': {'ran': True, 'pass': True, 'cleanup': {'pass': True, 'state': 'blinky copied'}}})
+    row, = self.rows(caller / 'state' / 'run-1')
+    self.assertEqual((code, row['verdict'], row['run']), (0, 'pass', str(caller / 'state' / 'run-1' / BOARD)), row)
+
   def test_the_plan_runs_commissioned_boards_each_from_a_hosted_build(self):
     self.roster.write_text(json.dumps({'boards': [
       {'name': 'jlink_ok', 'tinyuf2': {'reentry': 'retained-register'}}, {'name': 'esp_ok', 'tinyuf2': {'reentry': 'dfu-detach'}},
@@ -769,10 +888,16 @@ class Stubbed(unittest.TestCase):
           self.assertIn('hosted_fault', r.stderr)
           self.assertEqual(output.read_text(), '', 'a rejected fault selects nothing')
 
-def workflow_job(name):
-  """The text of hil.yml's job `name`, up to the next job."""
-  text = (ROOT / '.github' / 'workflows' / 'hil.yml').read_text()
+def workflow_job(name, flow='hil.yml'):
+  """The text of the job `name` of the workflow `flow`, up to the next job."""
+  text = (ROOT / '.github' / 'workflows' / flow).read_text()
   return re.search(rf'\n  {name}:\n((?:    .*\n|\n)+)', text).group(1)
+
+
+def job_if(flow, name):
+  """The whole `if:` of the job `name` of `flow`, its whitespace normalised."""
+  found, = re.findall(r'^    if: (?:>-\n)?(.*\n(?:      .*\n)*)', workflow_job(name, flow), re.M)
+  return ' '.join(found.split())
 
 
 class Roster(unittest.TestCase):
@@ -781,6 +906,50 @@ class Roster(unittest.TestCase):
     self.assertEqual(hil_ci.split('test/hil/ci.json', ['max32666fthr']), ([], [], ['max32666fthr']))
     self.assertEqual(hil_ci.split('test/hil/ci.json', ['max32666fthr'], build_pending=True),
                      ([], ['max32666fthr'], ['max32666fthr']))
+
+
+class ForkRecord(unittest.TestCase):
+  def setUp(self):
+    t = tempfile.TemporaryDirectory()
+    self.addCleanup(t.cleanup)
+    self.out = Path(t.name)
+    (self.out / 'hosted' / 'b').mkdir(parents=True)
+
+  def admit(self, board='b', **run):
+    with mock.patch.object(hil_ci.subprocess, 'run', **run) as child:
+      return hil_ci.fork_record(board, 'r.json', self.out, self.out / 'hosted'), child
+
+  def test_the_childs_word_decides(self):
+    record = self.out / 'b.build.json'
+    for out, code, want in (('{"pass": true}\n', 0, (record, True, '')), ('{"pass": true}\n', 2, 'exit 2'),
+                            ('{"pass": false, "error": "no"}\n', 2, 'refused: no'), ('', -24, 'without a result (exit -24'),
+                            ('[]\n', 0, 'without a result'), ('x\n', 0, 'without a result')):
+      with self.subTest(out=out, code=code):
+        got, child = self.admit(return_value=mock.Mock(returncode=code, stdout=out))
+        self.assertIn('--firmware-only', child.call_args.args[0])
+        if isinstance(want, tuple):
+          self.assertEqual(got, want)
+        else:
+          self.assertEqual(got[:2], (record, False))
+          self.assertIn(want, got[2])
+    got, _ = self.admit(side_effect=subprocess.TimeoutExpired('x', 1))
+    self.assertIn('TimeoutExpired', got[2])
+    got, child = self.admit('c')
+    self.assertIn('no hosted build of c', got[2])
+    child.assert_not_called()
+
+  def test_the_childs_stderr_is_kept_bounded_in_the_upload_and_never_printed(self):
+    log = self.out / 'b.admit-stderr.txt'
+    crash = "import sys; sys.stderr.write('x' * 5000 + '##[error]boom'); sys.exit(1)"
+    run = subprocess.run
+    for what, code, kept in (('a crash', crash, 'x' * 87 + '##[error]boom'), ('silent', 'import sys; sys.exit(1)', None)):
+      with self.subTest(what), mock.patch.object(hil_ci, 'FORK_ADMIT_LOG', 100), \
+           contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
+        (_, ok, why), _ = self.admit(side_effect=lambda cmd, **kw: run([sys.executable, '-c', code], **kw))
+        self.assertFalse(ok)
+        self.assertEqual(log.read_text() if log.exists() else None, kept)
+        self.assertEqual('(stderr: b.admit-stderr.txt)' in why, kept is not None, why)
+        self.assertEqual((out.getvalue(), err.getvalue(), 'boom' in why), ('', '', False))
 
 
 class Workflow(unittest.TestCase):
@@ -802,6 +971,16 @@ class Workflow(unittest.TestCase):
                   "          toolchain: esp-idf\n          toolchain_version: ${{ steps.idf.outputs.version }}\n", leg)
     self.assertIn('name: hil-build-${{ matrix.board }}\n', leg)
     self.assertIn('if-no-files-found: error\n          overwrite: true\n', leg)
+
+  def test_a_slow_leg_fails_at_a_step_before_its_job_is_cancelled(self):
+    """Only a step's own limit ends a leg as a failure; at the job's the run is `cancelled`, which hil_comment.yml skips."""
+    head, *steps = re.split(r'(?m)^      - ', workflow_job('hil-build'))
+    limit = {s.splitlines()[0]: re.findall(r'^        timeout-minutes: (\d+)$', s, re.M) for s in steps}
+    self.assertEqual([s for s, t in limit.items() if not t],   # each only names a version
+                     ["name: The cmake board's toolchain", "name: CI's ESP-IDF image version"])
+    for other in ('name: Set up ESP-IDF', 'name: Set up the cmake toolchain'):   # a leg runs one of them
+      total = sum(int(t[0]) for s, t in limit.items() if t and s != other)
+      self.assertLess(total, int(re.search(r'^    timeout-minutes: (\d+)$', head, re.M).group(1)))
 
   def test_the_idf_leg_sets_up_the_image_hil_hosted_names_and_fails_on_any_other(self):
     m = re.search(r"- name: CI's ESP-IDF image version\n(?:        .*\n)*?        run: \|\n((?:          .*\n)+)",
@@ -825,11 +1004,33 @@ class Workflow(unittest.TestCase):
     directory and admits each board from its own <board>/ there; a board with none is not-run."""
     rig = workflow_job('hil-run')
     self.assertIn('    needs: [select, hil-build]\n', rig)
-    self.assertIn("    if: ${{ !cancelled() && needs.select.result == 'success' && needs.select.outputs.boards != '' }}\n",
-                  rig)
     self.assertIn('          pattern: hil-build-*\n          merge-multiple: true\n          path: ${{ runner.temp }}/hil-build\n',
                   rig)
     self.assertIn('--out "$HIL_OUT" --hosted "$RUNNER_TEMP/hil-build"\n', rig)
+
+  def test_a_forks_code_never_gets_the_rig(self):
+    """hil.yml's rig job skips a fork's PR; the fork's rig job checks out only the default branch and takes the builds as
+    firmware, and the report reads the summary of that job's own run."""
+    flows = ROOT / '.github' / 'workflows'
+    hil, comment = (flows / 'hil.yml').read_text(), (flows / 'hil_comment.yml').read_text()
+    self.assertNotIn('actions/download-artifact@v', comment)   # pinned by commit: the file's header says why
+    self.assertEqual(job_if('hil.yml', 'hil-run'),
+                     "${{ !cancelled() && needs.select.result == 'success' && needs.select.outputs.boards != '' && "
+                     "(github.event_name != 'pull_request' || "
+                     'github.event.pull_request.head.repo.full_name == github.repository) }}')
+    self.assertEqual(job_if('hil_comment.yml', 'plan'),
+                     "github.event.workflow_run.event == 'pull_request' && github.repository == 'adafruit/tinyuf2' && "
+                     'github.event.workflow_run.head_repository.full_name != github.repository && '
+                     "github.event.workflow_run.conclusion != 'cancelled'")
+    self.assertEqual(job_if('hil_comment.yml', 'hil-run-fork'),
+                     "needs.plan.outputs.number != '' && needs.plan.outputs.boards != ''")
+    self.assertEqual((hil.count('self-hosted'), comment.count('self-hosted')), (1, 1))
+    job = comment[comment.index('\n  hil-run-fork:\n'):comment.index('\n  hil-comment:\n')]
+    self.assertIn('hil_ci.py --firmware-only', job)
+    self.assertNotIn('ref:', comment)
+    self.assertNotIn(': write', job)
+    report = comment[comment.index('- name: Download the records'):comment.index('- name: Render the report')]
+    self.assertNotIn('run-id', report)
 
   def test_a_build_fault_fails_only_its_board_in_its_attempt_before_building(self):
     m = re.search(r'- name: Build and pack the record\n(?:        .*\n)*?        run: \|\n((?:          .*\n)+)',
@@ -844,8 +1045,7 @@ class Workflow(unittest.TestCase):
         (d / 'python3').chmod(0o755)
         log = d / 'calls.log'
         base = {k: v for k, v in os.environ.items() if not k.startswith(('GIT_', 'GITHUB_'))}
-        r = subprocess.run(['bash', '-eo', 'pipefail', '-c', textwrap.dedent(m.group(1))], cwd=ROOT,
-                           capture_output=True, text=True,
+        r = subprocess.run(['bash', '-e', '-c', textwrap.dedent(m.group(1))], cwd=ROOT, capture_output=True, text=True,
                            env=dict(base, PATH=f'{d}:{os.environ["PATH"]}', LOG=str(log), RUNNER_TEMP=str(d / 'temp'),
                                     BOARD=board, FAULT=fault, GITHUB_RUN_ATTEMPT=attempt))
         self.assertEqual(r.returncode, 1 if fails else 0, r.stdout + r.stderr)
@@ -901,6 +1101,7 @@ def run(bat, files, version):
 
 ht.load_helper = load_helper
 ht.record_facts = lambda record, board, workdir: json.loads(os.environ['HIL_FACTS'])
+ht.record_row = lambda *a, **k: None
 ht.admit_record = lambda *a: ({}, {'version': 'v'})
 ht.probe_busy = lambda board: []
 ht.Battery.run = run
@@ -941,10 +1142,10 @@ class RealRunner(unittest.TestCase):
     record.write_text(json.dumps({'pass': True, 'boards': [{'board': LPC, 'status': 'ok', 'firstError': ''}]}))
     return record, True, ''
 
-  def main(self, battery, out, lock_wait):
+  def main(self, battery, out, lock_wait, *argv):
     with mock.patch.dict(os.environ, dict(self.env, HIL_BATTERY=battery)), mock.patch.object(sys, 'stdout', io.StringIO()):
       return hil_ci.main(['--roster', 'ci.json', '--out', str(out), '--board', LPC, '--lock-wait', str(lock_wait),
-                          '--hosted', str(self.tmp / 'hosted')])
+                          '--hosted', str(self.tmp / 'hosted'), *argv])
 
   def row(self, out):
     return json.loads((out / 'summary.json').read_text())['boards'][0]
@@ -999,6 +1200,19 @@ class RealRunner(unittest.TestCase):
                      ('pass', 'found-left', 'hil_test.py', rec['pid'], False))
     self.assertTrue((later / f'{LPC}.done').exists())
     self.assertEqual((self.helper.record_state(LPC)[0], self.helper.open_cleanup_failures(LPC)), ('empty', []))
+
+  def test_a_failed_cleanup_of_a_forks_run_leaves_the_board_to_the_next_run_and_a_trusted_ones_does_not(self):
+    mock.patch.object(hil_ci, 'fork_record', self.admit).start()
+    for name, argv, later in (('fork', ['--firmware-only'], 0), ('trusted', [], 2)):
+      with self.subTest(name):
+        state = self.tmp / name
+        self.assertEqual(self.main('pass', state / 'run-1', 0, '--fail-at', 'cleanup', *argv), 2)
+        row = self.row(state / 'run-1')
+        self.assertEqual((row['verdict'], row['cleanupPass'], row['exit']), ('blocker', False, 4))
+        self.assertEqual(len(self.helper.open_cleanup_failures(LPC)), 1)
+        self.assertEqual(hil_ci.unfinished(state, LPC), [] if argv else ['run-1'])
+        self.assertEqual(self.main('pass', state / 'run-2', 0), later)
+    self.assertEqual(self.row(self.tmp / 'fork' / 'run-2')['previousCleanupFailure']['how'], 'ended-failed')
 
   def test_a_ci_battery_waiting_on_the_board_is_not_unfinished_to_a_runner_that_takes_it_meanwhile(self):
     tries, ended = self.tmp / 'tries', {}

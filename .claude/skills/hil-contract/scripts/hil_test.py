@@ -121,12 +121,30 @@ STLINK_DONE = {'-halt': 'Core halted', '-run': 'Core run', '-rst': 'Software res
                '-u': 'Data read successfully', '#Delay': 'The system go to sleep for'}
 CMAKE_RECORD_FILES = ('_bin/tinyuf2.bin', '_bin/apps/blinky.uf2')   # besides the flash's inputs
 UPDATE_UF2 = '_bin/apps/update-tinyuf2.uf2'
+MAX_HEX_RUNS = 16   # contiguous runs of a bootloader HEX, each a file and a readback; a real build has up to 2
+FACTS_INPUTS = (*cb.FACTS_FILES, CMAKE_RECORD_FILES[0], '_bin/tinyuf2.hex')   # board_facts.read's
+FLASH_SCRIPT = 'tinyuf2.jlink'   # the J-Link flash target's own command file: the provider writes its own
 # ports whose update-tinyuf2.uf2 is the bootloader BIN itself, written in place (ports/mimxrt10xx/CMakeLists.txt); the
 # sector board_flash.c erases and programs is its _flash_cache's size (flashCache); every other port's is a self_update app
 UPDATE_PORTS = {'mimxrt10xx'}
+CI_DONE_WAIT = 5   # s for hil_ci.py's `.done` once its battery's lock is free (run_task)
 # the interrupt's raw write (SKILL.md Update, step 5): its alternating passes, its byte offset on the drive (TinyUF2
 # takes a UF2 block anywhere: src/ghostfat.c uf2_write_block) and the child's bound in s
 INTERRUPT_PASSES, INTERRUPT_OFFSET, INTERRUPT_TIMEOUT = 25, 0x100000, 120
+CONFINED_FILES = ('/etc/ld.so.cache', '/etc/mtools.conf', '/etc/localtime')   # what mcopy reads beside /usr
+# x86-64 system calls that reach past setpriv's landlock rules, which cover no socket (another user's openocd on this
+# host runs commands for whoever connects), no file metadata, no signal, no other process's scheduling and no IPC object;
+# and those that would leave a process reap() does not find: mcopy starts none
+DENIED_SYSCALLS = (41, 53, 425,                               # socket, socketpair, io_uring_setup
+                   90, 91, 268, 452, 92, 93, 94, 260,         # chmod, fchmod, fchmodat, fchmodat2, *chown*
+                   188, 189, 190, 463, 197, 198, 199, 466,    # *setxattr*, *removexattr*
+                   132, 235, 261, 280, 469,                   # utime, utimes, futimesat, utimensat, file_setattr
+                   62, 129, 200, 234, 297, 424,               # kill, *sigqueueinfo, tkill, tgkill, pidfd_send_signal
+                   141, 142, 144, 203, 251, 314,              # setpriority, sched_set*, ioprio_set
+                   29, 30, 31, 64, 65, 66, 220,               # SysV shm*, sem*
+                   68, 69, 70, 71, 240, 241,                  # SysV msg*, mq_open, mq_unlink
+                   56, 57, 58, 435, 109, 112)                 # clone, fork, vfork, clone3, setpgid, setsid
+PRLIMIT64, FCNTL, FCNTL_OWNER = 302, 72, (8, 15)              # F_SETOWN, F_SETOWN_EX: whom O_ASYNC signals
 # every block reaches the device before the write returns (O_DIRECT is Linux's, as is the runner)
 WRITE_FLAGS = os.O_WRONLY | getattr(os, 'O_DIRECT', 0) | os.O_SYNC
 JLINK_CONNECTED = r'(?m)^Cortex-M\w+ identified\.$'
@@ -328,11 +346,10 @@ def record_facts(record_path, board, workdir):
   if board.get('kind') == 'esp':
     return esp_source_facts(board)
   _, row, root, _ = record_row(record_path, board)
-  rels = (*cb.FACTS_FILES, CMAKE_RECORD_FILES[0], '_bin/tinyuf2.hex')
-  if not all(r in row.get('sha256', {}) for r in rels):
+  if not all(r in row.get('sha256', {}) for r in FACTS_INPUTS):
     raise Refused(f'{record_path}: no board facts in the record (rebuild it: check_build.py --board {board["name"]} '
                   f'--shared --hil-config <roster>)')
-  copied(root, rels, row, workdir / 'facts')
+  copied(root, FACTS_INPUTS, row, workdir / 'facts')
   try:
     return bf.read(workdir / 'facts', FLASH_LIMITS[board['device']])
   except (bf.Refused, OSError) as e:
@@ -379,6 +396,16 @@ def apply_layout(board, facts):
   board.update(install=(base, start), app=(start, end))
 
 
+def board_layout(record_path, board, workdir, firmware_only=False):
+  """The board's facts, its layout applied. A fork's record (`firmware_only`) is admitted as one here, for every later
+  read of it (pin_records)."""
+  if firmware_only:
+    record_row(record_path, board, firmware_only=True)
+  facts = record_facts(record_path, board, workdir)
+  apply_layout(board, facts)
+  return facts
+
+
 # ------------------------------------------------------------------ images
 
 def parse_hex(path):
@@ -418,6 +445,8 @@ def verify_images(data, workdir):
       runs[-1][1].append(data[a])
     else:
       runs.append((a, bytearray([data[a]])))
+  if len(runs) > MAX_HEX_RUNS:
+    raise Refused(f'the HEX has {len(runs)} separate runs, over the {MAX_HEX_RUNS} taken')
   for a, run in runs:
     (Path(workdir) / f'hex-{a:x}.bin').write_bytes(run)
   return [(a, Path(workdir) / f'hex-{a:x}.bin') for a, _ in runs]
@@ -534,6 +563,16 @@ def make_uf2(img, base, family, workdir):
   return src, out
 
 
+def fixture_uf2(board, facts, nonce, workdir):
+  """The fixture as `board`'s copy step writes it, in its family and inside its app: (fixture, BIN, UF2, block count)."""
+  fix, start = fixture(facts, nonce), facts['appStart']
+  app_bin, app_uf2 = make_uf2(fix['image'], start, facts['family'], workdir)
+  blocks = contiguous_uf2(app_uf2, facts['family'], start, 'fixture UF2')
+  check_ranges({start: 0, start + 256 * len(blocks) - 1: 0}, [board['app']], FLASH_LIMITS[board['device']],
+               'fixture UF2')
+  return fix, app_bin, app_uf2, len(blocks)
+
+
 # ------------------------------------------------------------------ processes
 
 CHILDREN = []
@@ -554,22 +593,66 @@ def registering():
       raise Interrupted(f'interrupted by {signal.Signals(signum).name}')
 
 
-def spawn(cmd, log, timeout, cwd=None, stderr_to_log=False, env=None):
+def syscall_filter():
+  """The seccomp filter (classic BPF) under which DENIED_SYSCALLS, any call of another ABI (i386, x32), whose numbers
+  differ, prlimit64 on a pid (glibc starts with one on 0, itself) and an fcntl of FCNTL_OWNER fail with EPERM."""
+  load, equal, at_least, ret = 0x20, 0x15, 0x35, 0x06   # BPF_LD|W|ABS, BPF_JMP|JEQ|K, BPF_JMP|JGE|K, BPF_RET|K
+  code = [(load, 0, 0, 4), (equal, 0, 'deny', 0xC000003E),     # seccomp_data.arch is AUDIT_ARCH_X86_64
+          (load, 0, 0, 0), (at_least, 'deny', 0, 0x40000000),  # seccomp_data.nr, not __X32_SYSCALL_BIT
+          *((equal, 'deny', 0, nr) for nr in DENIED_SYSCALLS),
+          # the low half of args[0] and args[1]: the kernel takes a pid and a cmd as 32 bits
+          (equal, 0, 2, PRLIMIT64), (load, 0, 0, 16), (equal, 'allow', 'deny', 0),
+          (equal, 0, 'allow', FCNTL), (load, 0, 0, 24), *((equal, 'deny', 0, cmd) for cmd in FCNTL_OWNER),
+          (ret, 0, 0, 0x7FFF0000), (ret, 0, 0, 0x00050000 | errno.EPERM)]   # SECCOMP_RET_ALLOW, SECCOMP_RET_ERRNO
+  verdict = {'allow': len(code) - 2, 'deny': len(code) - 1}   # jumps count from the next instruction
+  return b''.join(struct.pack('<HBBI', op, *(verdict[j] - i - 1 if j in verdict else j for j in (jt, jf)), k)
+                  for i, (op, jt, jf, k) in enumerate(code))
+
+
+def confined(cmd, dev, source, seccomp):
+  """`cmd` behind util-linux setpriv, which execs it only once all of this holds: no new privileges, the filter file
+  `seccomp`, and of the file system only /usr, CONFINED_FILES and the file `source` to read, and the device node `dev`
+  to read and write."""
+  rules = [('execute,read-file,read-dir', '/usr'), *(('read-file', f) for f in CONFINED_FILES if os.path.exists(f)),
+           ('read-file', source), ('read-file,write-file', dev)]
+  return ['setpriv', '--no-new-privs', '--seccomp-filter', str(seccomp), '--landlock-access', 'fs',
+          *(a for access, path in rules for a in ('--landlock-rule', f'path-beneath:{access}:{path}')), '--', *cmd]
+
+
+def prove_confinement(log):
+  """Refused unless mcopy starts confined on this host: Battery.copy never runs it otherwise."""
+  try:
+    code, out = spawn(['mcopy', '--version'], log, 10, confine=(os.devnull, os.devnull))
+  except (SpawnTimeout, OSError) as e:
+    code, out = None, f'{type(e).__name__}: {e}'
+  if code != 0 or 'GNU mtools' not in out:
+    raise Refused('mcopy does not start confined (util-linux setpriv with landlock on x86-64, SKILL.md Execution): '
+                  f'exit {code}: {out.strip()[-200:]}')
+
+
+def spawn(cmd, log, timeout, cwd=None, stderr_to_log=False, env=None, confine=None):
   """Run a child in its own process group with a bound; a child that survives SIGKILL (D state on a
   stuck USB device) is left in CHILDREN for cleanup to see. Children spawned during cleanup inherit its
   blocked SIGTERM and SIGINT, so only SIGKILL (reap) may be relied on to end them. With `stderr_to_log`, the
   child's stderr goes to the log only and the output returned is its stdout. `env` adds to the environment.
-  A timeout raises SpawnTimeout and an interruption Interrupted, each carrying the output so far."""
-  return collect(launch(cmd, log, cwd, stderr_to_log, env), cmd, log, timeout)
+  A timeout raises SpawnTimeout and an interruption Interrupted, each carrying the output so far. With `confine`, a
+  (device node, source file) pair, the child is confined() to them, its filter file beside `log`."""
+  if confine is None:
+    return collect(launch(cmd, log, cwd, stderr_to_log, env), cmd, log, timeout)
+  seccomp = Path(log).with_name('confined.bpf')
+  seccomp.write_bytes(syscall_filter())
+  p = launch(confined(cmd, *confine, seccomp), log, cwd, stderr_to_log, env,
+             stdin=subprocess.DEVNULL)   # an inherited one is out of landlock's reach
+  return collect(p, cmd, log, timeout)
 
 
-def launch(cmd, log, cwd=None, stderr_to_log=False, env=None):
+def launch(cmd, log, cwd=None, stderr_to_log=False, env=None, stdin=None):
   """spawn()'s child started, tracked in CHILDREN, not waited for: collect() ends it."""
   with open(log, 'a') as f:
     f.write('$ ' + ' '.join([f'{k}={v}' for k, v in (env or {}).items()] + list(map(str, cmd))) + '\n')
     f.flush()
     with registering():
-      p = subprocess.Popen([str(c) for c in cmd], stdout=subprocess.PIPE,
+      p = subprocess.Popen([str(c) for c in cmd], stdin=stdin, stdout=subprocess.PIPE,
                            stderr=f if stderr_to_log else subprocess.STDOUT, text=True, errors='replace',
                            start_new_session=True, cwd=cwd, env=env and {**os.environ, **env})
       CHILDREN.append(p)
@@ -2032,19 +2115,20 @@ def pin_records(*paths):
   RECORDS.update(dict.fromkeys(os.path.abspath(p) for p in paths if p))
 
 
-def record_row(record_path, board):
+def record_row(record_path, board, firmware_only=False):
   """(record, its row of this board, build dir, backend) of a passing --shared build of this board on the checkout
-  now, clean, in the backend the HIL takes for it; a pinned record's first admission."""
+  now, clean, in the backend the HIL takes for it; a pinned record's first admission. `firmware_only`: a fork's build,
+  from another commit and agentrc than this checkout's, whose record then vouches for neither."""
   key = os.path.abspath(record_path)
   if RECORDS.get(key) is None:
-    admitted = read_record_row(record_path, board)
+    admitted = read_record_row(record_path, board, firmware_only)
     if key not in RECORDS:
       return admitted
     RECORDS[key] = admitted
   return RECORDS[key]
 
 
-def read_record_row(record_path, board):
+def read_record_row(record_path, board, firmware_only=False):
   try:
     rec = json.loads(Path(record_path).read_text())
   except (OSError, ValueError) as e:
@@ -2065,6 +2149,8 @@ def read_record_row(record_path, board):
     idf = rec.get('idf') or {}
     if idf.get('mode') != 'docker' or idf.get('image') != image:
       raise Refused(f'{record_path}: an IDF build from {idf.get("mode")} {idf.get("image")}; the HIL takes CI\'s {image} only')
+  if firmware_only:
+    return rec, row, cb.ROOT / row['buildDir'], want
   try:
     now = cb.identity({board['port']})
   except (cb.Fail, OSError) as e:
@@ -2098,7 +2184,16 @@ def admit_flash(record_path, row, root, board):
   if not bound:
     raise Refused(f'{record_path}: its flash target is not bound to this roster flasher {want} (rebuild it with '
                   f'check_build.py --board {board["name"]} ... --shared --hil-config <roster>)')
-  return {'root': root, 'binding': fl, 'sha256': recorded(root, inputs, row)}
+  return {'root': root, 'binding': fl, 'sha256': recorded(root, [i for i in inputs if i != FLASH_SCRIPT], row)}
+
+
+def consumed_files(board, row):
+  """The files of a record's build dir that the battery and its cleanup read."""
+  if board.get('kind') == 'esp':
+    return (*cb.FLASH['esptool'][1], *esp.RECORD_FILES)
+  inputs = [i for i in cb.FLASH[board['flasher']][1] if i != FLASH_SCRIPT]
+  update = (UPDATE_UF2,) if UPDATE_UF2 in row['sha256'] else ()
+  return (*inputs, *FACTS_INPUTS, *CMAKE_RECORD_FILES, *update)
 
 
 def recorded(root, rels, row):
@@ -2449,7 +2544,8 @@ class Battery:
     """`leaves` False is an in-place update's copy (update_to): its flush is evidence only, and the drive's version
     read back afterwards, never DFU leaving, is the criterion."""
     dev = block_device(self.usb_path)
-    code, out = spawn(['mcopy', '-o', '-i', dev, uf2, '::APP.UF2'], self.log, 60)
+    # mcopy parses the drive the board's firmware serves, a fork's included
+    code, out = spawn(['mcopy', '-o', '-i', dev, uf2, '::APP.UF2'], self.log, 60, confine=(dev, uf2))
     if code:
       raise StepFail('mcopy failed', {'tail': out.strip().splitlines()[-5:]})
     # fsync of this node waits on this device's writeback only; a host-wide sync waits on every drive's (#552)
@@ -2476,21 +2572,13 @@ class Battery:
   def run(self, files, version):
     f = self.f
     nonce = os.urandom(16)
-    self.fix = fixture(f, nonce)
-    app_bin, app_uf2 = make_uf2(self.fix['image'], f['appStart'], f['family'], self.dir)
-    blocks = parse_uf2(app_uf2.read_bytes())
-    payload = {}
-    for bl in blocks:
-      if bl['family'] != f['family'] or not bl['flags'] & UF2_FLAG_FAMILY:
-        raise Refused('generated UF2 has the wrong family')
-      payload.update({bl['addr'] + i: x for i, x in enumerate(bl['data'])})
-    check_ranges(payload, [self.b['app']], FLASH_LIMITS[self.b['device']], 'fixture UF2')
+    self.fix, app_bin, app_uf2, blocks = fixture_uf2(self.b, f, nonce, self.dir)
     self.step('install', lambda: self.install(files))
     # cleared once the bootloader has run board_init (the register's clock), so a magic a failed reenter left
     # cannot send the copied app back to DFU
     self.step('dfu', lambda: dict(self.dfu_after_install(version), dblTapReg=self.clear_dbl_tap()))
 
-    self.step('copy', lambda: self.copy(app_uf2, len(blocks), nonce))
+    self.step('copy', lambda: self.copy(app_uf2, blocks, nonce))
 
     def app_ran():
       # the bootloader writes DBL_TAP_MAGIC as it boots: a probe connect that resets inside that window
@@ -3409,8 +3497,7 @@ def admit_record(record_path, board, facts, workdir):
       raise Refused(f'{files["hex"]} and {files["bin"]} do not hold the same bytes')
     files['verify'] = verify_images(data, workdir)
     check_bootloader_bin(files['bin'], board, facts, 'candidate')
-  if shutil.which('mcopy') is None:
-    raise Refused('mcopy must be on PATH')
+  prove_confinement(workdir / 'hil.log')
   check_flasher(board)
   return files, fw
 
@@ -3505,6 +3592,11 @@ def run_task(args, board, facts, helper, workdir, task, row, files, update):
     # a transition check for the remote driver: CI's markers name a battery an older driver started without this lock
     try:
       earlier = [] if args.ci_state_root is None else hil_ci.unfinished(args.ci_state_root, board['name'])
+      # a fork's settled cleanup failure gets its .done from hil_ci.py only after its battery released this lock
+      end = time.monotonic() + CI_DONE_WAIT
+      while earlier and time.monotonic() < end:
+        time.sleep(0.2)
+        earlier = hil_ci.unfinished(args.ci_state_root, board['name'])
     except OSError as e:
       raise Refused(f'CI state root {args.ci_state_root} cannot be read: {e}')
     if earlier:
@@ -3739,6 +3831,8 @@ def main(argv=None):
   r.add_argument('--fail-at', choices=(*STEPS['esp'], *STEPS['update'][2:], 'cleanup'),
                  help='acceptance only: fail this step, or the cleanup, to exercise cleanup and its logging')
   r.add_argument('--try-reentry', choices=REENTRY_METHODS, help="commissioning only, while the roster's reentry is unset")
+  r.add_argument('--firmware-only', action='store_true', help="a fork's build: its record need not be of this checkout's "
+                 'commit, dependencies or agentrc (SKILL.md Build, Fork)')
   r.add_argument('--update-record', help='the update battery in place of the app battery: the check_build --variant '
                  "record whose updater the board takes before the candidate's (SKILL.md Execution, Update)")
   r.add_argument('--lock-wait', type=int, default=0,
@@ -3824,8 +3918,7 @@ def main(argv=None):
     run_dir.mkdir(parents=True)
     board = select_route(load_board(args.config, args.board), args.route, run=args.cmd == 'run')
     pin_records(args.build_record, getattr(args, 'update_record', None))
-    facts = record_facts(args.build_record, board, run_dir)
-    apply_layout(board, facts)
+    facts = board_layout(args.build_record, board, run_dir, getattr(args, 'firmware_only', False))
     helper = load_helper()
     provider()
     if args.cmd == 'run':

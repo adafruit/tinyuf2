@@ -5,15 +5,19 @@ here from `--hosted` (hil_hosted.py; the rig builds nothing), every run kept, a 
 the job.
 
   hil_ci.py --board B [B ...] --roster test/hil/ci.json --out DIR --hosted DIR [--lock-wait S]
-            [--fail-at STEP]
+            [--fail-at STEP] [--firmware-only]
 
+`--firmware-only`: the builds are a fork's (SKILL.md Build, Fork), each admitted in a process of its own; a board of
+KEPT_BOOTLOADER is refused. A battery's copies of a fork's files (RUN_COPIES) are removed once it ended, but where it
+left its board for recovery.
 `--out` is this run's directory under a state directory kept across runs (`<state>/<run id>`): the build
 record, each board's run directory (`hil_test.py run --run-root`: its report, hil.log and output) and the
 `<board>.started` / `<board>.done` markers go there; the battery touches `.started` once it holds the board
 (`run --started-marker`) and `.done` before it releases it (`run --done-marker`), so whoever takes the lock meanwhile
 never sees a waiting battery started, and whoever takes it next sees it finished. A `.started` without its `.done` in
-any earlier run is a run that ended without a report or with a blocker, a failed cleanup among them (SKILL.md
-Recovery): that board is a blocker here until recovery removes the marker, though its lock ended with that run. Runs
+any earlier run is a run that ended without a report or with a blocker, a failed cleanup among them but for a
+firmware-only run's settled one (settled_cleanup_failure; SKILL.md Recovery): that board is a blocker here until
+recovery removes the marker, though its lock ended with that run. Runs
 older than PRUNE_DAYS with every marker done are removed; one with a marker left is kept, whatever its age. Each
 battery's report pair is prepared for the upload (prepare()), and summary.json carries the shared run rules'
 `sharedVerdict` beside each native `verdict`, which alone decides the exit, each battery's `steps`, `cleanupPass` (null
@@ -29,6 +33,7 @@ said, an unfinished CI run, an older helper's cleanup holder, a process on the b
 tinyuf2 left still running).
 """
 import argparse
+import contextlib
 import json
 import os
 import shutil
@@ -44,6 +49,7 @@ import hil_run_report as run_report  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[4]
 HIL_TEST = Path(__file__).resolve().with_name('hil_test.py')
+HIL_HOSTED = HIL_TEST.with_name('hil_hosted.py')
 # agentrc-relative: the report core, loaded only once the bootstrap took agentrc's identity
 REPORT_CORE = 'skills/hil/scripts/hil_report_core.py'
 REPORT_NOTICE = 'skills/hil/scripts/hil_report_notice.py'   # the unavailable notice, loadable when the core is not
@@ -52,7 +58,15 @@ UNPREPARED = 'report not prepared'
 UPLOAD_VIEWS = 'upload-views'
 STEPS = ('install', 'dfu', 'copy', 'app-ran', 'reenter', 'recopy', 'cleanup')   # hil_test.py --fail-at
 LOCK_WAIT = 600
+FORK_ADMIT_TIMEOUT = 300   # seconds; hil_hosted.py limits its own CPU time below it
+FORK_ADMIT_LOG = 64 << 10   # bytes kept of its stderr, the last ones
 PRUNE_DAYS = 30
+ADMIT_WORK = 'admit-work-'   # prefix of hil_hosted.py's work directories in `--out`
+# in a run directory: hil_test.py's copies of the build's files, its ELFs among them, and the images it makes
+RUN_COPIES = ('facts', 'record', 'hex-*.bin', 'app.*', '*.uf2')
+# never given a fork's firmware: the rig's other users boot these through the TinyUF2 a battery leaves and never rewrite
+# it (Adafruit_TinyUSB_Arduino, ArduinoCore-samd and tinyusb flash metro_m4_express from 0x4000 up)
+KEPT_BOOTLOADER = ('metro_m4_express',)
 
 
 def roster_entries(roster):
@@ -113,12 +127,70 @@ def prune(state, keep, days=PRUNE_DAYS):
       shutil.rmtree(d, ignore_errors=True)
 
 
-def hosted_record(board, roster, out, hosted):
-  """The board's record, admitted from its hosted build under `hosted` (hil_hosted.py admit): (record, ok, why)."""
-  import hil_hosted   # here only: it loads the runner, which hil_remote.py's clients never import
+def drop_copies(where):
+  """Remove each run directory's RUN_COPIES under `where`: a fork's could fill the state directory trusted runs need."""
+  for d in where.glob('run-*'):
+    for p in (p for pattern in RUN_COPIES for p in d.glob(pattern)):
+      if p.is_dir():
+        shutil.rmtree(p, ignore_errors=True)
+      else:
+        with contextlib.suppress(OSError):
+          p.unlink()
+
+
+def unbuilt(board, hosted):
+  return f'no hosted build of {board} under {hosted}: its build failed or never reached the rig'
+
+
+def fork_record(board, roster, out, hosted):
+  """hosted_record for a fork's build: the admission parses its files in a child, which a hostile one can only end. The
+  child's stderr may hold the fork's text: the uploaded `<board>.admit-stderr.txt` keeps it, never this job's log."""
   record = out / f'{board}.build.json'
   if not (hosted / board).is_dir():
-    return record, False, f'no hosted build of {board} under {hosted}: its build failed or never reached the rig'
+    return record, False, unbuilt(board, hosted)
+  cmd = [sys.executable, HIL_HOSTED, 'admit', '--firmware-only', '--artifact', hosted / board, '--board', board,
+         '--roster', roster, '--out', out]
+  why, log = 'no result', out / f'{board}.admit-stderr.txt'
+  try:
+    with open(log, 'w') as err:
+      r = subprocess.run([str(c) for c in cmd], cwd=ROOT, stdout=subprocess.PIPE, stderr=err, text=True,
+                         timeout=FORK_ADMIT_TIMEOUT)
+    why = f'exit {r.returncode}'
+    got = json.loads(r.stdout.splitlines()[-1])
+    ok, why = r.returncode == 0 and got['pass'] is True, got.get('error') or why
+  except (subprocess.TimeoutExpired, OSError, ValueError, LookupError, TypeError) as e:
+    ok, why = False, f'the admission ended without a result ({why}, {type(e).__name__})'
+  finally:
+    for work in out.glob(f'{ADMIT_WORK}*'):   # a killed child's
+      shutil.rmtree(work, ignore_errors=True)
+  kept = f' (stderr: {log.name})' if keep_tail(log, FORK_ADMIT_LOG) else ''
+  return record, ok, '' if ok else f"fork's build refused{kept}: {why}"[:400]
+
+
+def keep_tail(path, limit):
+  """`path` cut to its last `limit` bytes, or removed when empty: whether it is kept."""
+  try:
+    with open(path, 'rb+') as f:
+      size = f.seek(0, os.SEEK_END)
+      if size > limit:
+        f.seek(size - limit)
+        tail = f.read(limit)
+        f.seek(0)
+        f.write(tail)
+        f.truncate()
+    if not size:
+      path.unlink()
+    return size > 0
+  except OSError:
+    return False
+
+
+def hosted_record(board, roster, out, hosted):
+  """The board's record, admitted from its hosted build under `hosted` (hil_hosted.py admit): (record, ok, why)."""
+  record = out / f'{board}.build.json'
+  if not (hosted / board).is_dir():
+    return record, False, unbuilt(board, hosted)
+  import hil_hosted   # here only: it loads the runner, which hil_remote.py's clients never import
   try:
     return hil_hosted.admit(hosted / board, board, roster, out), True, ''
   except (hil_hosted.ht.Refused, hil_hosted.cb.Fail, OSError) as e:
@@ -149,7 +221,8 @@ def launch(cmd, where):
   return report, code if code == report.get('exitCode') else None
 
 
-def battery(board, roster, record, where, lock_wait, fail_at=None, ci_state_root=None, done=None, started=None):
+def battery(board, roster, record, where, lock_wait, fail_at=None, ci_state_root=None, done=None, started=None,
+            firmware_only=False):
   """One `hil_test.py run` with its run directory under `where`, `ci_state_root` a remote driver's (its
   --ci-state-root), `done` and `started` CI's markers (its --done-marker, --started-marker). Returns launch()'s (report
   or None, exit)."""
@@ -164,6 +237,8 @@ def battery(board, roster, record, where, lock_wait, fail_at=None, ci_state_root
     cmd += ['--started-marker', started]
   if fail_at:
     cmd += ['--fail-at', fail_at]
+  if firmware_only:
+    cmd.append('--firmware-only')
   return launch(cmd + [roster], where)
 
 
@@ -221,7 +296,27 @@ def withhold(where, why, usable):
   return unsafe
 
 
-def run_board(board, roster, out, state, lock_wait, hosted, fail_at=None, markers=True):
+def settled_cleanup_failure(code, report, board):
+  """Whether a battery's report shows that its cleanup failed and nothing of the run is left: exit 4, published and
+  uninterrupted, the board's one row with an explicitly empty survivor list, the board's lock ended cleanly, and no
+  session, receipt, probe user or build-lock keeper named (fields the runner writes only when there is one)."""
+  try:
+    row, = report['results']
+    cleanup, lock = row['cleanup'], row['lock']
+    published = json.loads(Path(report['reportPath']).read_text())
+    left = [d.get(k) for d, keys in ((report, ('reportError', 'inProcessKeeper')),
+                                     (row, ('pendingSessions', 'legacyPending', 'probeUsers', 'recoveryBlocker',
+                                            'buildLocksKept')),
+                                     (cleanup, ('receipts',))) for k in keys]
+    return (code == report['exitCode'] == 4 and published['_hil']['termination'] == 'completed' and
+            row['board'] == board and row['ran'] is True and cleanup['pass'] is False and cleanup['survivors'] == [] and
+            cleanup['state'] in ('unknown', 'untouched') and lock['endedCleanly'] is True and lock['errors'] == [] and
+            not any(left))
+  except (OSError, ValueError, LookupError, TypeError, AttributeError):
+    return False
+
+
+def run_board(board, roster, out, state, lock_wait, hosted, fail_at=None, markers=True, firmware_only=False):
   """One board's row: CI's markers under `state`, the record admitted from `hosted` (the directory of hosted builds,
   one <board> each), the battery, its verdict and its prepared report pair. `markers` false is a remote driver's:
   `state` is CI's state directory, read, never written, and checked again by the runner under its lock
@@ -237,20 +332,26 @@ def run_board(board, roster, out, state, lock_wait, hosted, fail_at=None, marker
             'detail': f'run {", ".join(earlier)} under {state} started a battery on {board} and never finished: '
                       'recover the board, then remove its marker'}
   t0 = time.monotonic()
-  record, ok, why = hosted_record(board, roster, out, hosted)
+  record, ok, why = (fork_record if firmware_only else hosted_record)(board, roster, out, hosted)
   build_s = round(time.monotonic() - t0)
   if not ok:
     return {'board': board, 'phase': 'build', 'verdict': 'not-run', 'detail': why, 'buildS': build_s}
   done, started = (out / f'{board}.done', out / f'{board}.started') if markers else (None, None)
   wait = lock_wait() if callable(lock_wait) else lock_wait
   t0 = time.monotonic()
-  report, code = battery(board, roster, record, out / board, wait, fail_at, None if markers else state, done, started)
+  report, code = battery(board, roster, record, out / board, wait, fail_at, None if markers else state, done, started,
+                         firmware_only)
   run_s = round(time.monotonic() - t0)
   v, detail = run_report.verdict(code, report, board)
-  if done is not None and v == 'blocker':   # the battery's own touch stands only where this verdict agrees
+  # a fork's firmware can fail its own cleanup: the next run may take the board, its battery installing TinyUF2 first
+  open_marker = v == 'blocker' and not (firmware_only and settled_cleanup_failure(code, report, board))
+  if done is not None and open_marker:   # the battery's own touch stands only where this verdict agrees
     done.unlink(missing_ok=True)
   elif done is not None and started.exists():   # a battery that never held the board leaves no marker
     done.touch()
+  # a board left for recovery keeps its copies, which a survivor may still read: its marker refuses any further run
+  if firmware_only and not (started is not None and started.exists() and not done.exists()):
+    drop_copies(out / board)
   row = {'board': board, 'phase': 'battery', 'verdict': v, 'detail': detail, 'run': str(out / board), 'exit': code,
          'report': report is not None, 'buildS': build_s, 'runS': run_s}
   native = run_report.row_of(report, board)
@@ -271,9 +372,12 @@ def run_board(board, roster, out, state, lock_wait, hosted, fail_at=None, marker
 
 def summary(rows, roster):
   """The rows as a table: the native verdict, which decides the exit, and the shared run rules' verdict where it
-  differs or the report could not be prepared."""
+  differs or the report could not be prepared. Details are shown as code spans: a fork's record reaches them. agentrc's
+  literal() is not used, since this is written without a usable agentrc too. The job's stdout gets it as well, where the
+  runner takes `##[command]` anywhere in a line as a workflow command."""
   def cell(text):
-    return ' '.join(text.replace('|', '/').splitlines())
+    text = ' '.join(text.replace('|', '/').replace('`', "'").split()).replace('##[', '## [')
+    return text and f'`{text}`'
 
   def shared(r):
     if 'sharedVerdict' not in r or (r['sharedVerdict'] == r['verdict'] and not r['sharedDetail'].startswith(UNPREPARED)):
@@ -299,17 +403,23 @@ def main(argv=None):
   ap.add_argument('--fail-at', choices=STEPS, help='acceptance only (SKILL.md Execution): passed to every battery')
   ap.add_argument('--hosted', type=Path, required=True,
                   help="the hosted builds' directory (hil_hosted.py build), one <board> each")
+  ap.add_argument('--firmware-only', action='store_true', help="the builds are a fork's: their images alone, as data")
   args = ap.parse_args(argv)
+  args.out, args.hosted = args.out.resolve(), args.hosted.resolve()   # its children run in ROOT
   boards = sorted(set(args.board))
   unknown = sorted(set(boards) - set(roster_boards(args.roster)))
   if unknown:
     ap.error(f'not in {args.roster}: {unknown}')
+  kept = sorted(set(boards) & set(KEPT_BOOTLOADER)) if args.firmware_only else []
+  if kept:
+    ap.error(f"{kept}: a fork's TinyUF2 would stay there for the board's other users")
   args.out.mkdir(parents=True, exist_ok=True)
   (args.out / UPLOAD_VIEWS).unlink(missing_ok=True)
   state = args.out.parent
   prune(state, keep=args.out)
   t0 = time.monotonic()
-  rows = [run_board(b, args.roster, args.out, state, args.lock_wait, args.hosted, args.fail_at) for b in boards]
+  rows = [run_board(b, args.roster, args.out, state, args.lock_wait, args.hosted, args.fail_at,
+                    firmware_only=args.firmware_only) for b in boards]
   elapsed = round(time.monotonic() - t0)
   text = summary(rows, args.roster)
   sys.stdout.write(text)

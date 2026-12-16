@@ -4,14 +4,21 @@
 rendered as Markdown. The workflow checks freshness and posts it with agentrc's gh_pr_comment.py.
 
   hil_comment.py render --summary PATH --selection PATH --views PATH --roster NAME --head SHA --tested SHA
-                        --run-url URL --run-id N --attempt N --out FILE
+                        --run-url URL --run-id N --attempt N --out FILE [--fork-build-url URL [--changed PATH]]
+  hil_comment.py fork-plan --selection PATH --roster PATH
 
+`--fork-build-url`: the PR is a fork's, built by the run at URL and tested by run N with this checkout's harness, the
+commit `--tested`; `--changed` lists the PR's files, one per line, and `--roster` is the roster's checkout-relative
+path, by which the selected boards the rig does not take are reported (fork_split). `fork-plan` writes `boards=`, those
+it takes, to $GITHUB_OUTPUT.
 A missing or unreadable `--summary` or `--selection` renders as such, never as a pass or as no affected boards.
 Stdlib only, it runs on a hosted runner, with gh_pr_comment.py's artifact read and text handling from the agentrc
 the bootstrap selects (agentrc.py).
 """
 import argparse
 import functools
+import os
+import re
 import sys
 from pathlib import Path
 
@@ -27,6 +34,13 @@ cell = run_report.cell   # report text kept on one Markdown line and out of the 
 KINDS = (('passed', '✅'), ('failed', '❌'), ('blocked', '⛔'), ('not run', '⚪'))
 LEGEND = "✅ passed · ❌ failed · blank not run · — not in this board's run · run time includes lock wait and blinky"
 GH_PR_COMMENT = 'skills/hil/scripts/gh_pr_comment.py'
+# the default branch's, whatever a fork's PR changes in them
+HARNESS = ('.claude/skills/hil-contract/scripts/', '.claude/skills/build/scripts/', '.github/workflows/hil',
+           '.github/workflows/build.yml', '.github/actions/setup_toolchain/', 'lib/uf2', 'test/hil/')
+# what hil_test.py's esp_source_facts reads of the default branch, and the fork's build of the fork
+ESP_FACTS = re.compile(r'ports/espressif/(partitions-[^/]+\.csv|family\.cmake|boards/board_flash\.c|'
+                       r'boards/[^/]+/(board\.h|board\.cmake|sdkconfig)|bootloader_components/main/bootloader_start\.c)|'
+                       r'apps/dfu_runtime/src/usb_descriptors\.c')
 
 
 @functools.cache
@@ -137,15 +151,44 @@ def uncovered(selection):
   return ['Not covered on this rig:', *(f'- {literal(u["target"])}: {literal(u["reason"])}' for u in items), '']
 
 
+def fork_note(harness, changed):
+  """What a fork's report says of the harness, true whether or not a board ran: whose it is, and the PR's changes to it
+  and to the sources of an Espressif board's facts, which the rig does not take (`changed` None: not known)."""
+  text = f'From a fork: the rig takes only its firmware, with the default branch\'s harness (`{harness[:7]}`).'
+  if changed is None:
+    return [f'{text} ⚠️ Whether this pull request changes what the rig takes from the default branch could not be read.', '']
+  for what, files in (
+      ('The rig takes the default branch\'s copy of these, not this pull request\'s',
+       [f for f in changed if f.startswith(HARNESS)]),
+      ('An Espressif board\'s firmware is built from this pull request\'s copy of these, but the rig checks it against '
+       'the default branch\'s', [f for f in changed if ESP_FACTS.fullmatch(f)])):
+    if files:
+      more = f' and {len(files) - 5} more' if len(files) > 5 else ''
+      text += f' ⚠️ {what}: {", ".join(map(literal, files[:5]))}{more}.'
+  return [text, '']
+
+
 def render(summary, selection, meta, views='upload'):
   """The comment body. `summary` and `selection` are the parsed files or None; `meta` is {roster, head, tested,
-  runUrl, runId, attempt}."""
-  lines = [TITLE, '', f'### {meta["roster"]} (ci.lan)', '',
-           f'_PR head `{meta["head"][:7]}` · tested `{meta["tested"][:7]}` · '
+  runUrl, runId, attempt}, for a fork's PR also {forkBuildUrl, changed} and `roster` a path."""
+  fork = meta.get('forkBuildUrl')
+  built = f'[build]({fork})' if fork else f'tested `{meta["tested"][:7]}`'
+  lines = [TITLE, '', f'### {Path(meta["roster"]).name} (ci.lan)', '',
+           f'_PR head `{meta["head"][:7]}` · {built} · '
            f'[run {meta["runId"]}, attempt {meta["attempt"]}]({meta["runUrl"]})_', '']
+  if fork:
+    lines += fork_note(meta['tested'], meta['changed'])
   boards = None if selection is None else selection.get('boards') or []
   if boards is None:
     lines += ['_Selection unavailable._', '']
+  elif fork:   # the fork's own claim of what its change reaches
+    lines += [f'_The fork\'s run selected {len(boards)} board{"s" if len(boards) != 1 else ""}._', '']
+    rig, dropped = fork_split(boards, meta['roster'])
+    selection = dict(selection, uncovered=(selection.get('uncovered') or []) + dropped)
+    if not rig and summary is None:
+      if boards:
+        lines += ['**The rig takes none of them from a fork: no board ran.**', '']
+      return finish(lines + uncovered(selection))
   elif not boards:
     lines += ['_No affected boards on this rig; no HIL run for this push._', ''] + uncovered(selection)
     return finish(lines)
@@ -176,6 +219,35 @@ def read_json(path, key):
   return doc if isinstance(doc, dict) and isinstance(doc.get(key), list) else None
 
 
+def read_selection(path):
+  """The select job's selection, or None when it is missing or, a fork's being untrusted, not of its shape."""
+  sel = read_json(path, 'boards')
+  if sel is None:
+    return None
+  items = sel.get('uncovered', [])
+  ok = all(isinstance(b, str) for b in sel['boards']) and isinstance(items, list) and \
+      all(isinstance(u, dict) and isinstance(u.get('target'), str) and isinstance(u.get('reason'), str) for u in items)
+  return sel if ok else None
+
+
+def fork_split(named, roster):
+  """The boards of a fork's selection as (those the rig job runs, the rest as `uncovered` items). `named` is untrusted:
+  only names this roster has reach the rig job."""
+  rig = [b for b in hil_ci.split(roster, hil_ci.roster_boards(roster))[0]
+         if b in named and b not in hil_ci.KEPT_BOOTLOADER]
+  return rig, [{'target': b, 'reason': "its other users keep its bootloader, never a fork's: not run"
+                if b in hil_ci.KEPT_BOOTLOADER else "not commissioned in the default branch's roster: not run"}
+               for b in dict.fromkeys(named) if b not in rig]
+
+
+def fork_plan(selection, roster):
+  boards = fork_split((read_selection(selection) or {}).get('boards') or [], roster)[0]
+  with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as f:
+    f.write(f'boards={" ".join(boards)}\n')
+  print('boards:', ' '.join(boards) or 'none')
+  return 0
+
+
 def main(argv=None):
   ap = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
   sub = ap.add_subparsers(dest='cmd', required=True)
@@ -183,22 +255,32 @@ def main(argv=None):
   r.add_argument('--summary', required=True, help="hil_ci.py's summary.json, which may be missing")
   r.add_argument('--selection', required=True, help="the select job's hil-selection.json, which may be missing")
   r.add_argument('--views', required=True, help="hil_ci.py's upload-views decision file, which may be missing")
-  r.add_argument('--roster', required=True, help='roster file name, e.g. ci.json')
+  r.add_argument('--roster', required=True, help="roster file name, e.g. ci.json; a fork's PR: checkout-relative")
   r.add_argument('--head', required=True, help="the PR's head SHA")
   r.add_argument('--tested', required=True, help='the merge commit the rig tested')
   r.add_argument('--run-url', required=True)
   r.add_argument('--run-id', required=True)
   r.add_argument('--attempt', required=True)
   r.add_argument('--out', required=True)
+  r.add_argument('--fork-build-url', help="a fork's PR: the run that built it")
+  r.add_argument('--changed', type=Path, help="the fork PR's files, one per line")
+  p = sub.add_parser('fork-plan', help="the rig job's boards for a fork's PR")
+  p.add_argument('--selection', required=True)
+  p.add_argument('--roster', required=True, help='checkout-relative')
   args = ap.parse_args(argv)
+  if args.cmd == 'fork-plan':
+    return fork_plan(args.selection, args.roster)
   meta = {'roster': args.roster, 'head': args.head, 'tested': args.tested,
           'runUrl': args.run_url, 'runId': args.run_id, 'attempt': args.attempt}
+  if args.fork_build_url:
+    meta.update(forkBuildUrl=args.fork_build_url,
+                changed=args.changed.read_text(encoding='utf-8').splitlines() if args.changed else None)
   try:
     with open(args.views, encoding='utf-8') as f:
       views = f.read().strip()
   except (OSError, UnicodeError):
     views = None
-  body = render(read_json(args.summary, 'boards'), read_json(args.selection, 'boards'), meta, views)
+  body = render(read_json(args.summary, 'boards'), read_selection(args.selection), meta, views)
   with open(args.out, 'w', encoding='utf-8') as out:
     out.write(body)
   return 0

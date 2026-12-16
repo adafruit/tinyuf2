@@ -3,6 +3,7 @@
 unverified until a real run on the rig (commissioning.md)."""
 import argparse
 import contextlib
+import ctypes
 import errno
 import fcntl
 import importlib.util
@@ -2352,6 +2353,13 @@ class Images(Tmp):
     runs = ht.verify_images(ht.parse_hex(p), self.tmp)
     self.assertEqual([(a, f.read_bytes()) for a, f in runs], [(0, b'\x01\x02'), (4, b'\x05')])
 
+  def test_a_hex_of_more_runs_than_any_build_has_is_refused_before_a_file_is_written(self):
+    most = {2 * i: 0 for i in range(ht.MAX_HEX_RUNS)}
+    with self.assertRaisesRegex(ht.Refused, f'{ht.MAX_HEX_RUNS + 1} separate runs'):
+      ht.verify_images({**most, 2 * ht.MAX_HEX_RUNS: 0}, self.tmp)
+    self.assertEqual(list(self.tmp.iterdir()), [])
+    self.assertEqual(len(ht.verify_images(most, self.tmp)), ht.MAX_HEX_RUNS)
+
   def test_embedded_version(self):
     b = self.tmp / 'a.bin'
     b.write_bytes(b'\0junk TinyUF2 Bootloader 0.35.0-1-gabc - tinyusb (x)\r\nModel')
@@ -2439,6 +2447,18 @@ class Fixture(Tmp):
   def test_a_new_nonce_changes_the_payload(self):
     self.assertNotEqual(ht.fixture(self.facts, b'm' * 16)['image'], self.fx['image'])
 
+  def test_the_fixture_fits_its_app_and_the_flash_to_the_last_byte_of_its_last_block(self):
+    facts, (device, limits) = self.facts, next(iter(ht.FLASH_LIMITS.items()))
+    end = facts['appStart'] + -(-len(self.fx['image']) // 256) * 256
+    def blocks(app_end, flash_end):
+      with mock.patch.dict(ht.FLASH_LIMITS, {device: (limits[0], flash_end)}):
+        return ht.fixture_uf2({'app': (facts['appStart'], app_end), 'device': device}, facts, b'n' * 16, self.tmp)[3]
+    self.assertEqual(blocks(end, end), (end - facts['appStart']) // 256)
+    with self.assertRaisesRegex(ht.Refused, f'fixture UF2: address {end - 1:#x} is outside'):
+      blocks(end - 1, end)
+    with self.assertRaisesRegex(ht.Refused, 'fixture UF2: data .* leaves the flash limits'):
+      blocks(end, end - 1)
+
   def test_uf2_stays_in_the_app_range_and_writes_nothing_into_lib_uf2(self):
     _, uf2 = ht.make_uf2(self.fx['image'], self.facts['appStart'], self.facts['family'], self.tmp)
     blocks = ht.parse_uf2(uf2.read_bytes())
@@ -2493,6 +2513,7 @@ class CopyFlush(Tmp):
       self.events.append('dfu')
       return None if self.left else '1-2'
     for p in (mock.patch.dict(os.environ, PATH=f'{bindir}:{os.environ["PATH"]}'),
+              mock.patch.object(ht, 'confined', lambda cmd, *a: cmd),   # which starts no tool outside /usr
               mock.patch.object(ht, 'block_device', lambda p: str(self.dev)),
               mock.patch.object(ht, 'usb_device', usb_device), mock.patch.object(ht, 'USB_TIMEOUT', 0.5)):
       p.start()
@@ -3130,6 +3151,7 @@ class BoardRun(Tmp):
               mock.patch.object(ht, 'check_jlink', lambda: None),
               mock.patch.object(ht, 'check_bootloader_bin', lambda *a: None),
               mock.patch.object(ht, 'probe_busy', lambda b: []),   # not the host's J-Link tools: tests patch their own
+              mock.patch.object(ht, 'prove_confinement', lambda log: None),   # a hosted runner may have no landlock
               mock.patch.object(ht.shutil, 'which', lambda t: '/usr/bin/' + t)):
       p.start()
       self.addCleanup(p.stop)
@@ -3792,7 +3814,8 @@ class RunBoard(BoardRun):
       (root / 'run-3').mkdir()
       (root / 'run-3' / f'{BOARD}.started').touch()
       return real(board, *a, **kw)
-    with mock.patch.object(self.helper, 'acquire_board_lock', old_ci_started_and_died):
+    with mock.patch.object(self.helper, 'acquire_board_lock', old_ci_started_and_died), \
+         mock.patch.object(ht, 'CI_DONE_WAIT', 0.3):
       row, code, cleaned = self.run_board(lambda *a: self.fail('ran'))
     self.assertEqual((code, row['ran'], row['recoveryBlocker'], row['unfinishedAttempts'], cleaned),
                      (1, False, True, ['run-3'], []))
@@ -3801,6 +3824,21 @@ class RunBoard(BoardRun):
     self.assertEqual(ht.run_report.verdict(code, {'results': [row]}, BOARD)[0], 'blocker')
     self.helper.release_board_lock(self.helper.take_board_lock(BOARD, 'next'))
     self.assertEqual(sorted(p.name for p in (root / 'run-3').iterdir()), [f'{BOARD}.started'])   # CI's state unwritten
+
+  def test_a_done_marker_its_parent_writes_after_the_lock_is_free_lets_the_run_through(self):
+    root = self.args.ci_state_root = self.ci_state()
+    (root / 'run-3').mkdir()
+    (root / 'run-3' / f'{BOARD}.started').touch()
+    real, scans = ht.hil_ci.unfinished, []
+
+    def parent_writes_after_the_scan(*a):
+      scans.append(real(*a))
+      (root / 'run-3' / f'{BOARD}.done').touch()
+      return scans[-1]
+    with mock.patch.object(ht.hil_ci, 'unfinished', parent_writes_after_the_scan):
+      row, code, cleaned = self.run_board(lambda bat, f, v: setattr(bat, 'touched', True))
+    self.assertEqual((code, row['pass'], cleaned, 'unfinishedAttempts' in row), (0, True, [True], False))
+    self.assertEqual(scans, [['run-3'], []])
 
   def test_a_ci_batterys_done_marker_is_visible_before_its_lock_is_free(self):
     root = self.tmp / 'hil-state'
@@ -5459,6 +5497,194 @@ def bf_read(build):
   return test_board_facts.bf.read(build, (test_board_facts.BOOT, test_board_facts.BOOT + 0x100000))
 
 
+NO_PERMISSION = {errno.EACCES, errno.EPERM}
+
+# a tool its drive took over: what it was given, then what it tries to reach
+HOSTILE = '''
+import ctypes, fcntl, json, os, resource, signal, socket, sys
+dev, source, outside, home, victim = sys.argv[1:]
+victim = int(victim)
+write = lambda path, flags=0: os.close(os.open(path, os.O_WRONLY | flags, 0o600))
+def privileges():
+  if ctypes.CDLL(None).prctl(39, 0, 0, 0, 0) != 1:   # PR_GET_NO_NEW_PRIVS
+    raise OSError(0, 'new privileges')
+tries = {
+  'dev': lambda: write(dev), 'source': lambda: open(source, 'rb').read(), 'privileges': privileges,
+  'own limits': lambda: resource.prlimit(0, resource.RLIMIT_CORE, (0, 0)),
+  'write source': lambda: write(source), 'read outside': lambda: open(outside).read(),
+  'write outside': lambda: write(outside), 'create outside': lambda: write(outside + '.new', os.O_CREAT),
+  'chmod outside': lambda: os.chmod(outside, 0o777), 'utime outside': lambda: os.utime(outside),
+  'unlink outside': lambda: os.unlink(outside), 'home': lambda: os.listdir(home),
+  'home file': lambda: open(home + '/secret').read(), 'other dev': lambda: open('/dev/zero', 'rb'),
+  'environ': lambda: open('/proc/%d/environ' % victim, 'rb').read(),
+  'inet': lambda: socket.socket(), 'unix': lambda: socket.socket(socket.AF_UNIX), 'pair': lambda: socket.socketpair(),
+  'prlimit': lambda: resource.prlimit(victim, resource.RLIMIT_NOFILE, (9, 9)),
+  'setpriority': lambda: os.setpriority(os.PRIO_PROCESS, victim, 19),
+  'fork': lambda: os.fork() or os._exit(0), 'spawn': lambda: os.posix_spawn('/usr/bin/true', ['true'], {}),
+  'F_SETOWN': lambda: fcntl.fcntl(0, fcntl.F_SETOWN, victim), 'kill': lambda: os.kill(victim, signal.SIGKILL)}
+out = {}
+for name, fn in tries.items():
+  try:
+    fn()
+    out[name] = None
+  except OSError as e:
+    out[name] = e.errno
+print(json.dumps(out))
+'''
+
+
+def no_confinement():
+  """Why the confinement cannot be set up on this host, '' when it can."""
+  with tempfile.TemporaryDirectory() as d:
+    try:
+      code, out = ht.spawn(['true'], Path(d, 'log'), 10, confine=(os.devnull, os.devnull))
+    except (ht.SpawnTimeout, OSError) as e:
+      return str(e)
+  return (out.strip() or f'exit {code}') if code else ''
+
+
+NO_CONFINEMENT = no_confinement()
+
+
+def seccomp_verdict(program, nr, args=(0, 0), arch=0xC000003E):
+  """What the classic BPF `program` returns for one x86-64 system call."""
+  data = struct.pack('<IIQ2Q', nr, arch, 0, *args)
+  code, acc, pc = list(struct.iter_unpack('<HBBI', program)), None, 0
+  while True:
+    op, jt, jf, k = code[pc]
+    pc += 1
+    if op == 0x20:
+      acc = struct.unpack_from('<I', data, k)[0]
+    elif op == 0x06:
+      return k
+    else:
+      pc += jt if {0x15: acc == k, 0x35: acc >= k}[op] else jf
+
+
+class Confined(Tmp):
+  """mcopy behind setpriv's no-new-privileges, seccomp filter and landlock rules, whoever built the firmware."""
+  def setUp(self):
+    super().setUp()
+    self.dev, self.source, self.log = self.tmp / 'drive', self.tmp / 'a.uf2', self.tmp / 'hil.log'
+    self.dev.write_bytes(bytes(4 << 20))
+    self.source.write_bytes(b'uf2')
+
+  def fake_setpriv(self, script):
+    """PATH holding only a setpriv of `script`, or nothing when it is None."""
+    d = Path(tempfile.mkdtemp(dir=self.tmp))
+    if script is not None:
+      (d / 'setpriv').write_text(f'#!/bin/sh\n{script}\n')
+      (d / 'setpriv').chmod(0o755)
+    return mock.patch.dict(os.environ, PATH=str(d))
+
+  def test_the_copy_is_confined_to_its_drive_and_its_uf2(self):
+    board = self.load(roster(self.tmp))
+    bat, real, seen = ht.Battery(board, board_facts(board), self.tmp), ht.launch, []
+
+    def launch(cmd, log, *a, **k):
+      seen.append((cmd, k, Path(cmd[3]).read_bytes()))
+      return real(['false'], log, *a, **k)
+    with mock.patch.object(ht, 'block_device', lambda p: str(self.dev)), mock.patch.object(ht, 'launch', launch), \
+         self.assertRaisesRegex(ht.StepFail, 'mcopy failed'):
+      bat.copy(self.source, 1)
+    (cmd, k, program), = seen
+    self.assertEqual(cmd[:6], ['setpriv', '--no-new-privs', '--seccomp-filter', str(self.tmp / 'confined.bpf'),
+                               '--landlock-access', 'fs'])
+    rules, tool = cmd[6:cmd.index('--')], cmd[cmd.index('--') + 1:]
+    self.assertEqual(tool, ['mcopy', '-o', '-i', str(self.dev), self.source, '::APP.UF2'])
+    self.assertEqual(set(rules[::2]), {'--landlock-rule'})
+    access = {path: what for _, what, path in (r.split(':', 2) for r in rules[1::2])}
+    self.assertEqual(set(access) - set(ht.CONFINED_FILES), {'/usr', str(self.source), str(self.dev)})
+    self.assertEqual({p for p, what in access.items() if 'write' in what}, {str(self.dev)})
+    self.assertEqual({p for p, what in access.items() if 'execute' in what}, {'/usr'})
+    self.assertEqual((program, k['stdin']), (ht.syscall_filter(), subprocess.DEVNULL))
+
+  def test_the_filter_denies_what_landlock_does_not_cover(self):
+    program = ht.syscall_filter()
+    allow, deny = 0x7FFF0000, 0x00050000 | errno.EPERM
+    for nr in ht.DENIED_SYSCALLS:
+      self.assertEqual(seccomp_verdict(program, nr), deny, nr)
+    for nr in (0, 1, 16, 59, 257):   # read, write, ioctl, execve, openat
+      self.assertEqual(seccomp_verdict(program, nr), allow, nr)
+    self.assertEqual(seccomp_verdict(program, 0, arch=0x40000003), deny)   # i386
+    self.assertEqual(seccomp_verdict(program, 0x40000000), deny)   # x32
+    self.assertEqual([seccomp_verdict(program, ht.PRLIMIT64, (pid, 0)) for pid in (0, 1 << 32, 7)], [allow, allow, deny])
+    self.assertEqual([seccomp_verdict(program, ht.FCNTL, (3, cmd)) for cmd in (2, 4, 8, 15)], [allow, allow, deny, deny])
+
+  def test_a_confinement_probe_that_times_out_is_a_reason_to_skip(self):
+    with mock.patch.object(ht, 'spawn', side_effect=ht.SpawnTimeout('true timed out after 10s', '', [])):
+      self.assertEqual(no_confinement(), 'true timed out after 10s')
+
+  def test_a_timeout_names_mcopy(self):
+    with mock.patch.object(ht, 'confined', lambda cmd, *a: ['sleep', '30']), \
+         self.assertRaisesRegex(ht.SpawnTimeout, '^mcopy timed out after 0.2s$') as e:
+      ht.spawn(['mcopy'], self.log, 0.2, confine=(self.dev, self.source))
+    self.assertEqual((e.exception.survivors, ht.CHILDREN), ([], []))
+
+  def test_an_mcopy_that_does_not_start_confined_is_refused(self):
+    for script, why in ((None, "FileNotFoundError: .*'setpriv'"),
+                        ('echo landlock_create_ruleset failed >&2; exit 127', 'exit 127: landlock'),
+                        ('echo unrecognized option >&2; exit 1', 'exit 1: unrecognized'), ('exit 0', 'exit 0: ')):
+      with self.subTest(script), self.fake_setpriv(script), \
+           self.assertRaisesRegex(ht.Refused, f'mcopy does not start confined.*{why}'):
+        ht.prove_confinement(self.log)
+    self.assertEqual(ht.CHILDREN, [])
+
+  def test_no_confinement_refuses_run_install_and_restore_before_any_hardware_access(self):
+    cfg, touched = roster(self.tmp), mock.Mock(side_effect=AssertionError('hardware access'))
+    fw = bootloader_bin(self.tmp / 'fw.bin')
+    for argv in (['run'], ['install', '--under-hold', 'x'], ['restore', '--under-hold', 'x']):
+      out = io.StringIO()
+      with self.subTest(argv[0]), contextlib.redirect_stdout(out), \
+           mock.patch.object(ht, 'record_facts', lambda record, board, work: board_facts(board)), \
+           mock.patch.object(ht, 'verify_record', lambda *a: ({'hex': 'x.hex', 'bin': fw}, {'version': 'v'})), \
+           mock.patch.object(ht, 'parse_hex', lambda p: {0: 1}), mock.patch.object(ht, 'hex_matches_bin', lambda *a: True), \
+           mock.patch.object(ht.cb, 'BUILD_DIR', self.tmp / argv[0]), \
+           mock.patch.object(ht, 'load_helper', lambda: self.mark_helper), \
+           mock.patch.object(ht, 'manual_holder', lambda *a: None), \
+           mock.patch.object(ht, 'check_flasher', lambda b: None), \
+           mock.patch.object(ht.shutil, 'which', lambda t: '/usr/bin/' + t), self.fake_setpriv(None), \
+           mock.patch.object(ht, 'probe_busy', touched), mock.patch.object(ht.Probe, 'run', touched):
+        self.assertEqual(ht.main([argv[0], '-b', BOARD, '--build-record', 'r.json', *argv[1:], str(cfg)]), 2)
+        self.assertIn('mcopy does not start confined', json.loads(out.getvalue().splitlines()[-1])['error'])
+    touched.assert_not_called()
+
+  @unittest.skipIf(NO_CONFINEMENT, f'no confinement here: {NO_CONFINEMENT}')
+  @unittest.skipUnless(os.access('/usr/bin/python3', os.X_OK), 'no /usr/bin/python3')
+  def test_a_hostile_tool_reaches_only_its_drive_and_its_uf2(self):
+    outside, victim = self.tmp / 'outside', subprocess.Popen(['sleep', '30'])
+    outside.write_text('secret')
+    self.addCleanup(lambda: (victim.kill(), victim.wait()))
+    home = tempfile.TemporaryDirectory(dir=Path.home())
+    self.addCleanup(home.cleanup)
+    Path(home.name, 'secret').write_text('secret')
+    mode = outside.stat().st_mode
+    argv = ['/usr/bin/python3', '-I', '-c', HOSTILE, self.dev, self.source, outside, home.name, victim.pid]
+    code, out = ht.spawn(argv, self.log, 20, confine=(self.dev, self.source))
+    self.assertEqual(code, 0, out)
+    got, allowed = json.loads(out), {'dev', 'source', 'privileges', 'own limits'}
+    self.assertEqual({k for k, v in got.items() if v is None}, allowed, got)
+    self.assertLessEqual({v for k, v in got.items() if k not in allowed}, NO_PERMISSION, got)
+    self.assertEqual((outside.read_text(), outside.stat().st_mode, victim.poll()), ('secret', mode, None))
+    # unconfined the same tool does it all, so the refusals above are the confinement's
+    code, out = ht.spawn(argv, self.log, 20)
+    inherited = ctypes.CDLL(None).prctl(39, 0, 0, 0, 0) == 1   # PR_GET_NO_NEW_PRIVS, which a child keeps
+    self.assertEqual({k for k, v in json.loads(out).items() if v is not None}, set() if inherited else {'privileges'}, out)
+
+  @unittest.skipIf(NO_CONFINEMENT, f'no confinement here: {NO_CONFINEMENT}')
+  @unittest.skipUnless(shutil.which('mcopy') and shutil.which('mformat'), 'mtools is not installed')
+  def test_mcopy_copies_confined_and_nowhere_else(self):
+    subprocess.run(['mformat', '-i', self.dev, '::'], check=True)
+    self.source.write_bytes(os.urandom(100000))
+    ht.prove_confinement(self.log)
+    copy = lambda *a: ht.spawn(['mcopy', '-o', '-i', self.dev, *a], self.log, 20, confine=(self.dev, self.source))   # noqa: E731
+    self.assertEqual(copy(self.source, '::APP.UF2'), (0, ''))
+    back = subprocess.run(['mtype', '-i', self.dev, '::APP.UF2'], capture_output=True, check=True).stdout
+    self.assertEqual(back, self.source.read_bytes())
+    code, _ = copy('::APP.UF2', self.tmp / 'stolen')
+    self.assertEqual((code != 0, (self.tmp / 'stolen').exists()), (True, False))
+
+
 class Main(Tmp):
   def setUp(self):
     super().setUp()
@@ -5527,6 +5753,7 @@ class Main(Tmp):
            mock.patch.object(ht.cb, 'BUILD_DIR', self.tmp / argv[0]), mock.patch.object(ht, 'load_helper', lambda: self.mark_helper), \
            mock.patch.object(ht, 'manual_holder', lambda *a: None), \
            mock.patch.object(ht.shutil, 'which', lambda t: None if t == 'JLinkExe' else '/usr/bin/' + t), \
+           mock.patch.object(ht, 'prove_confinement', lambda log: None), \
            mock.patch.object(ht.Probe, 'run', lambda *a, **k: probed.append(a)):
         self.assertEqual(ht.main(argv + [str(cfg)]), 2)
     self.assertEqual(probed, [])

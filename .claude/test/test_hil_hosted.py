@@ -8,6 +8,8 @@ import io
 import json
 import os
 import re
+import signal
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -16,7 +18,9 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / '.claude' / 'skills' / 'hil-contract' / 'scripts'))
+import hil_ci  # noqa: E402
 import hil_hosted as hh  # noqa: E402
+import test_board_facts as tbf  # noqa: E402   its hand-built artifacts
 from test_hil_ci import workflow_job  # noqa: E402
 
 ht, cb = hh.ht, hh.cb
@@ -376,6 +380,208 @@ class Hosted(unittest.TestCase):
     self.assertEqual(tail[-1], 'error: boom')
     self.assertIn(f'line {hh.LOG_TAIL + 4}', tail)
     self.assertNotIn('line 0', tail)
+
+  def fork(self, artifact, board=BOARD):
+    """A fork's admission, its images' checks (real builds only) stood in for: (record, the checks' calls)."""
+    with mock.patch.object(hh, 'check_images') as checks:
+      return hh.admit(artifact, board, str(self.roster), self.out, firmware_only=True), checks
+
+  def fork_refused(self, pattern, artifact, board=BOARD):
+    with self.assertRaisesRegex(ht.Refused, pattern):
+      self.fork(artifact, board)
+
+  FLASH_ARGS = b'--flash-mode dio --flash-size 16MB\n0x0 bootloader/bootloader.bin\n'
+
+  def fork_build(self, board=BOARD, rec=None):
+    """A build of another commit, agentrc and roster, with a link and a script beside its files."""
+    rec = rec or (self.idf_tree(board) if board == BOARD else self.cmake_tree(board))
+    if board == BOARD:
+      (cb.BUILD_DIR / f'cmake-build-{board}' / 'flash_args').write_bytes(self.FLASH_ARGS)
+      rec['boards'][0]['sha256']['flash_args'] = hh.sha256(self.FLASH_ARGS)
+    rec['input'].update(head='0' * 40, dirty=True, deps={'lib/x': '1' * 40})
+    rec['agentrc'] = {'commit': '0' * 40}
+    artifact = self.build(board, rec)
+    prov = json.loads((artifact / hh.PROVENANCE).read_text())
+    prov['roster']['sha256'] = '0' * 64
+    (artifact / hh.PROVENANCE).write_text(json.dumps(prov))
+    (artifact / 'build' / 'run.py').write_text('x')
+    (artifact / 'link').symlink_to('/etc/passwd')
+    hh.shutil.rmtree(cb.BUILD_DIR / f'cmake-build-{board}')
+    return artifact
+
+  def test_a_forks_build_is_admitted_by_the_files_the_battery_reads_alone(self):
+    for board, names in ((BOARD, {*cb.FLASH['esptool'][1], *ht.esp.RECORD_FILES}),
+                         ('imxrt1064_evk', {'tinyuf2.hex', *cb.FACTS_FILES, *ht.CMAKE_RECORD_FILES, '_bin/tinyuf2.hex'})):
+      with self.subTest(board):
+        artifact = self.fork_build(board)
+        self.refused('', artifact, board)   # never as this repository's own
+        record, checks = self.fork(artifact, board)
+        checks.assert_called_once()
+        self.assertEqual(record.read_bytes(), (artifact / hh.record_name(board)).read_bytes())
+        root = cb.BUILD_DIR / f'cmake-build-{board}'
+        self.assertEqual({p.relative_to(root).as_posix() for p in root.rglob('*') if p.is_file()}, names)
+
+  def fork_images(self, board, files=None, **facts):
+    """fork_build of cmake `board` with images the battery's checks read, `facts` and `files` ({rel: bytes}) over
+    them, hashed as they are."""
+    rec = self.cmake_tree(board)
+    root, row = cb.BUILD_DIR / f'cmake-build-{board}', rec['boards'][0]
+    build = tbf.Build(root)
+    build.text = tbf.INFO + b'TinyUF2 Bootloader 1.0\r\n'
+    build.facts.update(tbf.words(**facts))
+    build.write()
+    images = {'tinyuf2.hex': (root / '_bin/tinyuf2.hex').read_bytes(),
+              '_bin/apps/blinky.uf2': ht.pack_uf2([(tbf.APP, b'b' * 256)], tbf.FACT_WORDS['family'])}
+    for rel, data in {**images, **(files or {})}.items():
+      (root / rel).write_bytes(data)
+    row['sha256'] = {rel: hh.sha256((root / rel).read_bytes()) for rel in row['sha256']}
+    return self.fork_build(board, rec)
+
+  def test_a_forks_images_pass_every_check_of_the_battery_or_refuse(self):
+    board = 'stm32h743nucleo'
+    mock.patch.object(ht, 'check_flasher').start()   # the host's tools
+    mock.patch.object(ht.shutil, 'which', return_value='/usr/bin/mcopy').start()
+    mock.patch.object(ht, 'prove_confinement').start()
+    fixture = mock.patch.object(ht, 'fixture', wraps=ht.fixture).start()
+
+    def admit():
+      return hh.admit(self.hosted / board, board, str(self.roster), self.out, firmware_only=True)
+    self.fork_images(board)
+    record = admit()
+    fixture.assert_called_once()
+    self.assertEqual(ht.RECORDS, {})
+    with self.assertRaisesRegex(ht.Refused, f'head {"0" * 40} differs from the checkout'):
+      ht.record_row(record, ht.load_board(self.roster, board))   # never as this repository's own
+    family = tbf.FACT_WORDS['family']
+    image = (self.hosted / board / 'build/_bin/tinyuf2.bin').read_bytes()
+    holed = ''.join(tbf.ihex(image[i:i + 1], tbf.BOOT + i).replace(':00000001FF\n', '')
+                    for i in (*range(0, len(image) - 1, 2), len(image) - 1)) + ':00000001FF\n'
+    cases = {
+      'a double-tap delay over the limit': (dict(dbl_tap_delay=tbf.bf.MAX_DBL_TAP_DELAY_MS + 1), 'TINYUF2_DBL_TAP_DELAY'),
+      'a corrupt BIN': (dict(files={'_bin/tinyuf2.bin': b'other'}), 'tinyuf2.bin'),
+      'an installed HEX that is not the BIN': (dict(files={'tinyuf2.hex': tbf.ihex(b'other', tbf.BOOT).encode()}),
+                                               'do not hold the same bytes'),
+      'an installed HEX with a hole in every second byte': (
+        dict(files={'tinyuf2.hex': holed.encode()}), 'separate runs'),
+      'a blinky outside the app': (dict(files={'_bin/apps/blinky.uf2': ht.pack_uf2([(tbf.BOOT, b'b' * 256)], family)}),
+                                   'block 0 is not'),
+      'an app region the fixture does not fit': (dict(flash_size=0x14000), 'fixture UF2: address .* is outside'),
+    }
+    for what, (over, err) in cases.items():
+      with self.subTest(what):
+        hh.shutil.rmtree(self.hosted)
+        self.fork_images(board, **over)
+        with self.assertRaisesRegex(ht.Refused, err):
+          admit()
+        self.assertEqual(ht.RECORDS, {})
+
+  def test_a_killed_admission_leaves_its_stderr_and_no_work_directory(self):
+    board = 'stm32h743nucleo'
+    mock.patch.object(ht, 'check_flasher').start()
+    mock.patch.object(ht, 'prove_confinement').start()
+    self.fork_images(board)
+    self.out.mkdir()
+
+    def killed_after(module, name, when, left):
+      real = getattr(module, name)
+
+      def stage(*args, **kw):
+        result = real(*args, **kw)
+        if when(args):
+          os.write(2, b'late')
+          os.kill(os.getpid(), signal.SIGKILL)
+        return result
+
+      def child(cmd, stderr, **kw):
+        pid = os.fork()
+        if not pid:
+          try:
+            os.dup2(stderr.fileno(), 2)
+            setattr(module, name, stage)
+            hh.admit(self.hosted / board, board, str(self.roster), self.out, firmware_only=True)
+          finally:
+            os._exit(1)
+        code = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+        left.extend(p for d in self.out.iterdir() if d.is_dir() for p in d.rglob('*') if p.is_file())
+        return subprocess.CompletedProcess(cmd, code, '')
+      return child
+    for what, module, name, when in (('staging', hh, 'from_fork', lambda args: args[0] == 'admit_files'),
+                                     ('the image checks', ht, 'admit_record', lambda args: True)):
+      left = []
+      with self.subTest(what), mock.patch.object(hil_ci.subprocess, 'run', killed_after(module, name, when, left)):
+        _, ok, why = hil_ci.fork_record(board, str(self.roster), self.out, self.hosted)
+        self.assertFalse(ok)
+        self.assertIn('exit -9', why)
+        self.assertTrue(left)   # what the child could not remove
+        self.assertEqual([p for p in self.out.iterdir() if p.is_dir()], [])
+        self.assertEqual((self.out / f'{board}.admit-stderr.txt').read_text(), 'late')
+
+  def test_a_batterys_input_copies_are_removed_and_its_evidence_stays(self):
+    board = 'stm32h743nucleo'
+    mock.patch.object(ht, 'check_flasher').start()
+    mock.patch.object(ht, 'prove_confinement').start()
+    self.fork_images(board)
+    record = hh.admit(self.hosted / board, board, str(self.roster), self.out, firmware_only=True)
+    run = self.out / board / 'run-1'
+    run.mkdir(parents=True)
+    b = ht.select_route(ht.load_board(self.roster, board), None)
+    self.addCleanup(ht.pin_records)
+    ht.pin_records(record)
+    facts = ht.board_layout(record, b, run, firmware_only=True)
+    ht.admit_record(record, b, facts, run)
+    ht.fixture_uf2(b, facts, b'', run)
+    self.assertEqual({p.name for p in run.iterdir()},
+                     {'facts', 'record', f'hex-{tbf.BOOT:x}.bin', 'app.bin', 'app.uf2'})
+    evidence = {'hil_report.json', 'hil_report.md', 'hil.log', 'readback-1.bin'}
+    for name in evidence:
+      (run / name).write_text('x')
+    hil_ci.drop_copies(self.out / board)
+    self.assertEqual({p.name for p in run.iterdir()}, evidence)
+
+  def test_a_forks_build_that_is_not_its_records_or_not_this_boards_refuses(self):
+    def row(**over):
+      return lambda rec: rec['boards'][0].update(over)
+    cases = {
+      'changed': (None, {'build/tinyuf2.bin': b'other'}, 'does not hash as recorded'),
+      'missing': (None, {'build/tinyuf2.bin': None}, 'tinyuf2.bin'),
+      'not hashed': (lambda rec: rec['boards'][0]['sha256'].pop('sdkconfig'), None, 'stopped on'),
+      'a hash of none': (lambda rec: rec['boards'][0]['sha256'].update(sdkconfig=None), None, 'not exactly'),
+      'no hashes': (row(sha256=[]), None, 'stopped on'),
+      'another build dir': (row(buildDir='../x'), None, 'build dir'),
+      'another flasher': (lambda rec: rec['boards'][0]['flash']['flasher'].update(uid='other'), None, 'not bound'),
+      'another board': (row(board=OTHER), None, 'not a passing'),
+      'another IDF': (lambda rec: rec['idf'].update(image='mine'), None, 'takes CI\'s'),
+      'an option of its own': (lambda rec: rec['boards'][0]['sha256'].update(flash_args=hh.sha256(b'--encrypt\n')),
+                               {'build/flash_args': b'--encrypt\n'}, 'flash_args'),
+    }
+    for what, (record, files, err) in cases.items():
+      with self.subTest(what):
+        hh.shutil.rmtree(self.hosted, ignore_errors=True)
+        artifact = self.fork_build()
+        self.forge(artifact, record, files)
+        self.fork_refused(err, artifact)
+        self.assertFalse((cb.BUILD_DIR / f'cmake-build-{BOARD}').exists())
+    artifact = self.hosted / BOARD
+    self.fork_refused('built for', artifact, OTHER)
+    target = artifact / 'build' / 'sdkconfig'
+    target.unlink()
+    target.symlink_to('/etc/passwd')
+    self.fork_refused('link', artifact)
+    with mock.patch.object(hh, 'MAX_TEXT', 10):
+      self.fork_refused('over the 10 bytes', artifact)
+
+  def test_a_forks_admission_is_limited_before_it_reads_anything(self):
+    order = mock.Mock()
+    order.admit.return_value = self.out / 'r.json'
+    args = ['admit', '--artifact', 'a', '--board', BOARD, '--roster', 'r', '--out', str(self.out)]
+    with mock.patch.object(hh.resource, 'setrlimit', order.limit), mock.patch.object(hh, 'admit', order.admit), \
+         contextlib.redirect_stdout(io.StringIO()):
+      self.assertEqual(hh.main([*args, '--firmware-only']), 0)
+      self.assertEqual([c[0] for c in order.mock_calls], ['limit', 'limit', 'admit'])
+      self.assertTrue(order.admit.call_args.args[-1])
+      order.reset_mock()
+      hh.main(args)
+      self.assertEqual([c[0] for c in order.mock_calls], ['admit'])
 
   def test_the_cli_prints_json_and_exits_2_on_a_refusal(self):
     with mock.patch.object(sys, 'stdout') as out:
