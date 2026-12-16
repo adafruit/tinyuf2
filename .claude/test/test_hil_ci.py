@@ -45,6 +45,9 @@ if "--started-marker" in sys.argv and not one["row"].get("locked"):   # the batt
 run_dir = os.path.join(sys.argv[sys.argv.index("--run-root") + 1], "run-1")
 os.makedirs(run_dir)
 open(os.path.join(run_dir, "hil.log"), "w").write("log\\n")
+for copies in ("facts", "record"):   # the runner's own copies of the admitted files
+    os.makedirs(os.path.join(run_dir, copies, "apps"))
+    open(os.path.join(run_dir, copies, "apps", "blinky.uf2"), "w").write("image")
 report = {"pass": one["row"].get("pass", False), "caveat": "", "results": [dict(board=sys.argv[sys.argv.index("-b") + 1], **one["row"])],
           "reportPath": os.path.join(run_dir, "hil_report.json")}
 report.update(one.get("report", {}))
@@ -595,6 +598,28 @@ class Stubbed(unittest.TestCase):
     self.assertFalse(self.out.exists())
     self.assertEqual(self.main('--board', kept), 1)   # this repository's own build reaches its admission
     self.assertEqual([a[0] for a in self.admitted], [kept])
+
+  def test_a_forks_image_copies_go_with_its_battery_unless_the_board_is_left_for_recovery(self):
+    clean, failed = {'pass': True, 'state': 'blinky copied'}, {'pass': False, 'state': 'unknown'}
+    passed = {'row': {'ran': True, 'pass': True, 'cleanup': clean}}
+    for what, argv, battery, code, kept in (
+        ('pass', ['--firmware-only'], passed, 0, False),
+        ('fail', ['--firmware-only'], {'row': {'ran': True, 'pass': False, 'cleanup': clean,
+                                               'steps': [{'step': 'dfu', 'pass': False, 'detail': 'x'}]}}, 1, False),
+        ('not-run', ['--firmware-only'], {'row': {'ran': False, 'locked': True, 'recoveryBlocker': False}}, 1, False),
+        # a blocker that never held the board leaves no marker, so nothing stops the next run from adding its own
+        ('blocker-unheld', ['--firmware-only'], {'row': {'ran': False, 'locked': True, 'recoveryBlocker': True}}, 2, False),
+        ('trusted', [], passed, 0, True),
+        ('blocker', ['--firmware-only'], {'row': {'ran': True, 'pass': False, 'cleanup': failed}, 'exit': 4}, 2, True)):
+      with self.subTest(what), mock.patch.object(hil_ci, 'fork_record', self.fake_admit):
+        out = self.state / what
+        self.assertEqual(self.main('--board', BOARD, *argv, battery=battery, out=out), code)
+        run = out / BOARD / 'run-1'
+        self.assertEqual([(run / d).exists() for d in ('facts', 'record')], [kept, kept])
+        for f in (run / 'hil.log', run / 'hil_report.json', out / BOARD / 'stdout.txt', out / f'{BOARD}.build.json'):
+          self.assertTrue(f.is_file(), f)
+        started, done = ((out / f'{BOARD}.{m}').exists() for m in ('started', 'done'))
+        self.assertEqual(started and not done, what == 'blocker')
 
   def test_the_fail_at_steps_are_the_runners(self):
     self.assertEqual(hil_ci.STEPS, (*ht.STEPS['esp'], 'cleanup'))

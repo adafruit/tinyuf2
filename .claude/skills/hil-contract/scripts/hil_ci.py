@@ -8,7 +8,8 @@ the job.
             [--fail-at STEP] [--firmware-only]
 
 `--firmware-only`: the builds are a fork's (SKILL.md Build, Fork), each admitted in a process of its own; a board of
-KEPT_BOOTLOADER is refused.
+KEPT_BOOTLOADER is refused. A battery's copies of a fork's files (RUN_COPIES) are removed once it ended, but where it
+left its board for recovery.
 `--out` is this run's directory under a state directory kept across runs (`<state>/<run id>`): the build
 record, each board's run directory (`hil_test.py run --run-root`: its report, hil.log and output) and the
 `<board>.started` / `<board>.done` markers go there; the battery touches `.started` once it holds the board
@@ -58,6 +59,7 @@ LOCK_WAIT = 600
 FORK_ADMIT_TIMEOUT = 300   # seconds; hil_hosted.py limits its own CPU time below it
 FORK_ADMIT_LOG = 64 << 10   # bytes kept of its stderr, the last ones
 PRUNE_DAYS = 30
+RUN_COPIES = ('facts', 'record')   # in a run directory: hil_test.py's copies of the build's files, its ELFs among them
 # never given a fork's firmware: the rig's other users boot these through the TinyUF2 a battery leaves and never rewrite
 # it (Adafruit_TinyUSB_Arduino, ArduinoCore-samd and tinyusb flash metro_m4_express from 0x4000 up)
 KEPT_BOOTLOADER = ('metro_m4_express',)
@@ -119,6 +121,13 @@ def prune(state, keep, days=PRUNE_DAYS):
     if d.is_dir() and d != keep and d.stat().st_mtime < cutoff and \
        all(p.with_suffix('.done').exists() for p in d.glob('*.started')):
       shutil.rmtree(d, ignore_errors=True)
+
+
+def drop_copies(where):
+  """Remove each run directory's RUN_COPIES under `where`: a fork's could fill the state directory trusted runs need."""
+  for d in where.glob('run-*'):
+    for name in RUN_COPIES:
+      shutil.rmtree(d / name, ignore_errors=True)
 
 
 def unbuilt(board, hosted):
@@ -307,6 +316,9 @@ def run_board(board, roster, out, state, lock_wait, hosted, fail_at=None, marker
     done.unlink(missing_ok=True)
   elif done is not None and started.exists():   # a battery that never held the board leaves no marker
     done.touch()
+  # a board left for recovery keeps its copies, which a survivor may still read: its marker refuses any further run
+  if firmware_only and not (started is not None and started.exists() and not done.exists()):
+    drop_copies(out / board)
   row = {'board': board, 'phase': 'battery', 'verdict': v, 'detail': detail, 'run': str(out / board), 'exit': code,
          'report': report is not None, 'buildS': build_s, 'runS': run_s}
   native = run_report.row_of(report, board)
