@@ -413,85 +413,105 @@ class Cli(unittest.TestCase):
     self.assertIn('      BY_TITLE: ${{ needs.plan.outputs.by-title }}\n', text)
 
   def test_a_forks_run_name_picks_its_pr_only_where_prs_open_or_closed_share_the_head(self):
-    pr = {'number': 8, 'state': 'open', 'base': {'repo': {'full_name': 'o/r'}},
-          'head': {'ref': 'b', 'sha': 'a' * 40, 'repo': {'full_name': 'f/r'}}}
-    gh, asked = self.tmp / 'gh', self.tmp / 'asked'
-    gh.write_text('#!/bin/sh\necho "$*" >> "$ASKED"\ncase "$*" in\n'
-                  '*state=all*) printf "%s" "$PRS"; exit "$PRS_EXIT";;\nesac\n'
-                  '[ -n "$PR_JSON" ] || exit 1\necho "$PR_JSON"\n')
-    gh.chmod(0o755)
-    head = pr['head']
+    head = {'ref': 'b', 'sha': 'a' * 40, 'repo': {'full_name': 'f/r'}}
+    pr = {'number': 8, 'state': 'open', 'head': head}
     closed = dict(pr, number=5, state='closed')
+    gh, asked = self.tmp / 'gh', self.tmp / 'asked'
+    gh.write_text('#!/bin/sh\necho "$*" >> "$ASKED"\nprintf "%s" "$PRS"\nexit "$PRS_EXIT"\n')
+    gh.chmod(0o755)
     both = [[pr], [closed]]   # over pages
-    others = [[pr, *(dict(closed, head=dict(head, **o)) for o in ({'sha': 'c' * 40}, {'repo': {'full_name': 'f/r2'}},
-                                                                 {'repo': None}))]]
-    count = 'api --paginate -X GET repos/o/r/pulls -f state=all -f per_page=100 -f head=f:b\n'
-    for what, found, prs, title, doc, want, asks in (
-        ('one PR, a foreign name', '8', [[pr]], 'HIL PR #5', closed, (0, 'number=8\n'), None),
-        ('others of its branch name', '8', others, 'HIL PR #5', closed, (0, 'number=8\n'), None),
-        ('no PR', '', [[]], 'HIL PR #8', pr, (0, 'number=\n'), None),
-        ('several open', '', both, 'HIL PR #8', pr, (0, 'number=8\n'), 8),
-        ("a closed sibling, the open one's name", '8', both, 'HIL PR #8', pr, (0, 'number=8\n'), 8),
-        ("a closed sibling's name", '8', both, 'HIL PR #5', closed, (0, 'number=\n'), 5),
-        ('no run-name', '8', both, 'HIL', pr, (0, 'number=\n'), None),
-        ('another form', '8', both, 'HIL PR #8/files', pr, (0, 'number=\n'), None),
-        ('a script', '8', both, 'HIL PR #$(id)', pr, (0, 'number=\n'), None),
-        ('another base', '8', both, 'HIL PR #8', dict(pr, base={'repo': {'full_name': 'x/r'}}), (0, 'number=\n'), 8),
-        ('another branch', '8', both, 'HIL PR #8', dict(pr, head=dict(head, ref='c')), (0, 'number=\n'), 8),
-        ('another commit', '8', both, 'HIL PR #8', dict(pr, head=dict(head, sha='c' * 40)), (0, 'number=\n'), 8),
-        ('another repo', '8', both, 'HIL PR #8', dict(pr, head=dict(head, repo={'full_name': 'g/r'})),
-         (0, 'number=\n'), 8),
-        ('a deleted repo', '8', both, 'HIL PR #8', dict(pr, head=dict(head, repo=None)), (0, 'number=\n'), 8),
-        ('no answer', '8', both, 'HIL PR #8', None, (1, ''), 8),
-        ('a failed count', '8', None, 'HIL PR #8', pr, (1, ''), None)):
+    foreign = [dict(pr, number=5, head=dict(head, **o)) for o in ({'sha': 'c' * 40}, {'ref': 'c'}, {'repo': None},
+                                                                  {'repo': {'full_name': 'f/r2'}})]
+    for what, prs, title, number, shared in (
+        ('one PR, a foreign name', [[pr]], 'HIL PR #5', '8', False),
+        ('one closed PR', [[closed]], 'HIL PR #5', '', False),
+        ('others of another head', [[pr, *foreign]], 'HIL PR #5', '8', False),
+        ('only others', [foreign], 'HIL PR #5', '', False),
+        ('one PR on two pages', [[pr], [pr]], 'HIL PR #5', '8', False),
+        ('no PR', [[]], 'HIL PR #8', '', False),
+        ('several open', [[pr, dict(pr, number=9)]], 'HIL PR #9', '9', True),
+        ("a closed sibling, the open one's name", both, 'HIL PR #8', '8', True),
+        ("a closed sibling's name", both, 'HIL PR #5', '', True),
+        ("another head's name", [[pr, closed, dict(foreign[0], number=7)]], 'HIL PR #7', '', True),
+        ("no PR's name", both, 'HIL PR #99', '', True),
+        ('no run-name', both, 'HIL', '', True),
+        ('another form', both, 'HIL PR #8/files', '', True),
+        ('a second line', both, 'HIL PR #8\nboards=x', '', True),
+        ('a script', both, 'HIL PR #$(id)', '', True),
+        ('a failed lookup', [[pr]], 'HIL PR #8', None, False),
+        ('no list', ['x'], 'HIL PR #8', None, False)):
       with self.subTest(what):
         asked.write_text('')
-        code, output, _, _ = self.g_step(
-          "Resolve the PR from the run's metadata", 0, found, flow='hil_comment.yml', HEAD_BRANCH='b', HEAD_REPO='f/r',
-          PRS_JSON='[]', TITLE=title, PR_JSON=json.dumps(doc) if doc else '', ASKED=str(asked),
-          PRS=''.join(map(json.dumps, prs or [[pr]])), PRS_EXIT='0' if prs else '1',   # fails after a page
+        code, output, _ = self.step(
+          "Resolve the PR from the run's metadata", 'hil_comment.yml', HEAD_BRANCH='b', HEAD_REPO='f/r', TITLE=title,
+          ASKED=str(asked), PRS=''.join(map(json.dumps, prs)), PRS_EXIT=str(int(what == 'a failed lookup')),
           PATH=f'{self.tmp}:{os.environ["PATH"]}')
-        # the post matches runs by name only where PRs share the head
-        shared = 'by-title=true\n' if prs is both else ''
-        self.assertEqual((code, output), (want[0], shared + want[1]))
-        self.assertEqual(asked.read_text(), count + (f'api repos/o/r/pulls/{asks}\n' if asks else ''))
+        if number is None:
+          self.assertNotEqual(code, 0)
+          self.assertEqual(output, '')
+        else:   # the post matches runs by name only where PRs share the head
+          self.assertEqual((code, output), (0, f'number={number}\nby-title={"true" if shared else ""}\n'))
+        self.assertEqual(asked.read_text(),
+                         'api --paginate -X GET repos/o/r/pulls -f state=all -f per_page=100 -f head=f:b\n')
 
-  def test_only_the_newest_build_of_each_planned_board_reaches_a_forks_rig_job(self):
+  def test_only_the_newest_selection_and_build_of_each_planned_board_are_downloaded_by_id(self):
     """download-artifact logs the name and digest of each it takes, and the runner takes a `##[command]` in them."""
     gh = self.tmp / 'gh'
     gh.write_text('#!/bin/sh\n[ "$*" = "api --paginate repos/o/r/actions/runs/9/artifacts?per_page=100" ] || exit 1\n'
                   '[ -n "$PAGES" ] || exit 1\nprintf "%s" "$PAGES"\n')
     gh.chmod(0o755)
     hostile = [(7, 'hil-build-##[add-mask]1%0A'), (8, 'hil-build-a##[add-mask]1'), (9, 'hil-build-'), (10, 'a'),
-               (11, 'hil-build-a b'), (12, 'hil-build-c'), (13, 'x-hil-build-a'), (14, 'hil-build-a\nbuilds=1')]
-    good, old = 'sha256:' + '0a' * 32, (1, 'hil-build-a')
+               (11, 'hil-build-a b'), (12, 'hil-build-c'), (13, 'x-hil-build-a'), (14, 'hil-build-a\nbuilds=1'),
+               (15, 'hil-selection\nselection=1'), (16, 'hil-selection##[add-mask]1')]
+    good, old, sel = 'sha256:' + '0a' * 32, (1, 'hil-build-a'), 'hil-selection'
     bad = ('##[add-mask]1', f'{good}##[add-mask]1', f'##[add-mask]1{good}', f'{good}\n', f'x\n{good}', good[:-1],
            good.upper(), '', None, 3)
-    for what, boards, pages, want in (
-        *((f'newest digest {d!r}', 'a b', [[old, (3, 'hil-build-a', d), (2, 'hil-build-b')]], (0, 'builds=2\n'))
-          for d in bad),
-        ('an older malformed digest', 'a', [[(1, 'hil-build-a', bad[0]), (2, 'hil-build-a')]], (0, 'builds=2\n')),
-        ('hostile names', 'a b', [[*hostile, (1, 'hil-build-a')], [(2, 'hil-build-b')]], (0, 'builds=1,2\n')),
-        ('duplicates, over pages', 'a b', [[(3, 'hil-build-a'), (5, 'hil-build-a')], [(4, 'hil-build-a')]],
-         (0, 'builds=5\n')),
-        ('no match', 'a b', [hostile], (0, 'builds=\n')),
-        ('no artifact', 'a b', [[]], (0, 'builds=\n')),
-        ('no answer', 'a b', [], (1, ''))):
+    for what, boards, pages, selection, builds in (
+        *((f'newest digest {d!r}', 'a b', [[old, (3, 'hil-build-a', d), (2, 'hil-build-b'), (4, sel), (5, sel, d)]],
+           '', '2') for d in bad),
+        ('an older malformed digest', 'a', [[(1, 'hil-build-a', bad[0]), (2, 'hil-build-a'), (3, sel, bad[0]),
+                                             (4, sel)]], '4', '2'),
+        ('hostile names', 'a b', [[*hostile, (1, 'hil-build-a')], [(2, 'hil-build-b'), (3, sel)]], '3', '1,2'),
+        ('duplicates, over pages', 'a b', [[(3, 'hil-build-a'), (5, 'hil-build-a'), (6, sel)],
+                                           [(4, 'hil-build-a'), (2, sel)]], '6', '5'),
+        ('no match', 'a b', [hostile], '', ''),
+        ('no artifact', 'a b', [[]], '', ''),
+        ('no answer', 'a b', [], None, None)):
       with self.subTest(what):
         doc = ''.join(json.dumps({'total_count': 9, 'artifacts': [
           {'id': i, 'name': n, 'digest': d[0] if d else good} for i, n, *d in page]})
                       for page in pages)
-        self.assertEqual(self.step('The builds of those boards', 'hil_comment.yml', RUN_ID='9', BOARDS=boards,
-                                   PAGES=doc, PATH=f'{self.tmp}:{os.environ["PATH"]}'), (*want, ''))
+        env = {'RUNNER_TEMP': str(self.tmp), 'PATH': f'{self.tmp}:{os.environ["PATH"]}'}
+        listed = self.step("The artifacts of the fork's run", 'hil_comment.yml', RUN_ID='9', PAGES=doc, **env)
+        if selection is None:
+          self.assertEqual(listed, (1, '', ''))
+          continue
+        self.assertEqual(listed, (0, f'selection={selection}\n', ''))
+        self.assertEqual(self.step('The builds of those boards', 'hil_comment.yml', BOARDS=boards, **env),
+                         (0, f'builds={builds}\n', ''))
+
+  def test_a_failed_artifact_lookup_fails_a_forks_plan_and_never_its_report(self):
     text = (ROOT / '.github' / 'workflows' / 'hil_comment.yml').read_text()
-    self.assertIn('      builds: ${{ steps.builds.outputs.builds }}\n', text)
-    lookup = re.search(r'\n      - name: The builds of those boards\n((?:        .*\n)+)', text).group(1)
-    self.assertIn("        if: steps.boards.outputs.boards != ''\n", lookup)
-    self.assertNotIn('continue-on-error', lookup)   # a failed lookup fails plan: a re-run repeats it
-    fetch = re.search(r"\n      - name: Fetch the fork's builds\n((?:        .*\n)+)", text).group(1)
-    self.assertIn("        if: needs.plan.outputs.builds != ''\n", fetch)   # no id is every artifact to the action
-    self.assertIn('          artifact-ids: ${{ needs.plan.outputs.builds }}\n', fetch)
-    self.assertNotRegex(fetch, r'\n          (name|pattern):')
+    plan, rig, comment = (text[text.index(f'\n  {a}:\n'):text.index(f'\n  {b}:\n') if b else None] for a, b in
+                          (('plan', 'hil-run-fork'), ('hil-run-fork', 'hil-comment'), ('hil-comment', None)))
+
+    def step(job, name):
+      return re.search(rf'\n      - name: {re.escape(name)}\n((?:        .*\n)+)', job).group(1)
+    self.assertNotIn('continue-on-error', plan)   # a re-run of failed jobs repeats what failed
+    self.assertIn("        if: steps.resolve.outputs.number != ''\n", step(plan, "The artifacts of the fork's run"))
+    self.assertIn("        if: steps.boards.outputs.boards != ''\n", step(plan, 'The builds of those boards'))
+    self.assertIn("    if: ${{ !cancelled() && needs.plan.outputs.number != '' }}\n", comment)
+    self.assertIn('        continue-on-error: true\n', step(comment, 'Download the selection'))
+    for output, source in (('selection', 'artifacts'), ('builds', 'builds')):
+      self.assertIn(f'      {output}: ${{{{ steps.{source}.outputs.{output} }}}}\n', plan)
+    for job, name, ids in ((plan, 'Download the selection', 'steps.artifacts.outputs.selection'),
+                           (rig, "Fetch the fork's builds", 'needs.plan.outputs.builds'),
+                           (comment, 'Download the selection', 'needs.plan.outputs.selection')):
+      with self.subTest(ids):
+        fetch = step(job, name)
+        self.assertIn(f"        if: {ids} != ''\n", fetch)   # no id is every artifact to the action
+        self.assertIn(f'          artifact-ids: ${{{{ {ids} }}}}\n', fetch)
+        self.assertNotRegex(fetch, r'\n          (name|pattern):')
 
   def test_the_rig_artifact_is_the_rig_jobs_attempts_and_fresh_checks_this_one(self):
     # re-running failed jobs keeps a passed rig job's outputs and artifact, so the pr-comment job's own attempt has none

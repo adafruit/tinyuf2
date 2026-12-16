@@ -29,6 +29,7 @@ jobs:
     outputs:
       number: ${{ steps.resolve.outputs.number }}
       by-title: ${{ steps.resolve.outputs.by-title }}
+      selection: ${{ steps.artifacts.outputs.selection }}
       boards: ${{ steps.boards.outputs.boards }}
       builds: ${{ steps.builds.outputs.builds }}
     steps:
@@ -37,10 +38,10 @@ jobs:
           persist-credentials: false
 
       - name: Fetch agentrc
-        run: |
-          dir=$(python3 "$H"/agentrc.py fetch)
-          echo "G=$dir/skills/hil/scripts/gh_pr_comment.py" >> "$GITHUB_ENV"
+        run: python3 "$H"/agentrc.py fetch
 
+      # hil.yml's run-name tells apart PRs sharing this head, closed ones too as their runs are on it as well: the fork's
+      # own word, so only of an open PR of exactly this head
       - name: Resolve the PR from the run's metadata
         id: resolve
         env:
@@ -48,36 +49,42 @@ jobs:
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
           HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
           HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
-          PRS_JSON: ${{ toJSON(github.event.workflow_run.pull_requests) }}
           TITLE: ${{ github.event.workflow_run.display_title }}
-        shell: bash   # -o pipefail: a failed count must not read as an unshared head
+        shell: bash   # -o pipefail: a failed lookup must not read as no PR, or as an unshared head
         run: |
-          num=$(python3 "$G" pr --repo "$GITHUB_REPOSITORY" --head-sha "$HEAD_SHA" \
-                  --head-branch "$HEAD_BRANCH" --head-repo "$HEAD_REPO" --prs "$PRS_JSON")
-          # closed ones too: their runs are on this head as well
-          shared=$(gh api --paginate -X GET "repos/$GITHUB_REPOSITORY/pulls" -f state=all -f per_page=100 \
-                     -f head="${HEAD_REPO%%/*}:$HEAD_BRANCH" |
-                     jq -s 'map(.[] | select(.head.sha == env.HEAD_SHA and .head.repo.full_name == env.HEAD_REPO)) |
-                            length')
-          # PRs sharing this head: hil.yml's run-name tells them apart, the fork's own word, so only of an open PR of
-          # exactly this head
-          if [ "$shared" -gt 1 ]; then
-            num=
-            echo "by-title=true" >> "$GITHUB_OUTPUT"
-            if [[ "$TITLE" =~ ^HIL\ PR\ #([0-9]+)$ ]]; then
-              pr=$(gh api "repos/$GITHUB_REPOSITORY/pulls/${BASH_REMATCH[1]}")
-              num=$(jq -r 'select(.state == "open" and .base.repo.full_name == env.GITHUB_REPOSITORY and
-                                  .head.repo.full_name == env.HEAD_REPO and .head.ref == env.HEAD_BRANCH and
-                                  .head.sha == env.HEAD_SHA) | .number' <<< "$pr")
-            fi
-          fi
-          echo "number=$num" >> "$GITHUB_OUTPUT"
+          pr=$(gh api --paginate -X GET "repos/$GITHUB_REPOSITORY/pulls" -f state=all -f per_page=100 \
+                 -f head="${HEAD_REPO%%/*}:$HEAD_BRANCH" |
+                 jq -rs 'map(.[] | select(.head.sha == env.HEAD_SHA and .head.ref == env.HEAD_BRANCH and
+                                          .head.repo.full_name == env.HEAD_REPO)) |
+                         unique_by(.number) | (length > 1) as $shared |
+                         map(select(.state == "open" and
+                                    (($shared | not) or env.TITLE == "HIL PR #\(.number)")) | .number) |
+                         "number=\(.[0] // "")", "by-title=\(if $shared then true else "" end)"')
+          echo "$pr" >> "$GITHUB_OUTPUT"
+
+      # the newest of each name, none if its digest is malformed: the fork supplies both, download-artifact logs them,
+      # and the runner takes a ##[command] anywhere in a logged line. So each is downloaded by id, looked up here by
+      # exact name
+      - name: The artifacts of the fork's run
+        id: artifacts
+        if: steps.resolve.outputs.number != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        shell: bash   # -o pipefail: a failed lookup fails plan, so a re-run of failed jobs repeats it
+        run: |
+          gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/artifacts?per_page=100" |
+            jq -s 'map(.artifacts[]) | group_by(.name) |
+                   map(max_by(.id) | select(.digest | strings | test("\\Asha256:[0-9a-f]{64}\\z")) | {(.name): .id}) |
+                   add // {}' > "$RUNNER_TEMP/artifacts.json"
+          id=$(jq '."hil-selection" // empty' "$RUNNER_TEMP/artifacts.json")
+          echo "selection=$id" >> "$GITHUB_OUTPUT"
 
       - name: Download the selection
-        continue-on-error: true
+        if: steps.artifacts.outputs.selection != ''
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: hil-selection
+          artifact-ids: ${{ steps.artifacts.outputs.selection }}
           path: ${{ runner.temp }}/selection
           run-id: ${{ github.event.workflow_run.id }}
           github-token: ${{ github.token }}
@@ -89,24 +96,14 @@ jobs:
           python3 "$H"/hil_comment.py fork-plan --selection "$RUNNER_TEMP/selection/hil-selection.json" \
             --roster test/hil/ci.json
 
-      # by exact name, the newest of each, none if its digest is malformed: the fork supplies both, download-artifact
-      # logs them, and the runner takes a ##[command] anywhere in a logged line. Here, since the farm's hosts are not
-      # provisioned with gh
+      # here, since the farm's hosts are not provisioned with gh
       - name: The builds of those boards
         id: builds
         if: steps.boards.outputs.boards != ''
         env:
-          GH_TOKEN: ${{ github.token }}
-          RUN_ID: ${{ github.event.workflow_run.id }}
           BOARDS: ${{ steps.boards.outputs.boards }}
-        shell: bash   # -o pipefail: a failed lookup fails plan, so a re-run of failed jobs repeats it
         run: |
-          ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/artifacts?per_page=100" |
-                  jq -rs '(env.BOARDS | split(" ") | map("hil-build-" + .)) as $names |
-                          map(.artifacts[] | select(.name | IN($names[]))) |
-                          group_by(.name) |
-                          map(max_by(.id) | select(.digest | strings | test("\\Asha256:[0-9a-f]{64}\\z")) | .id) |
-                          join(",")')
+          ids=$(jq -r '[.["hil-build-" + (env.BOARDS | split(" ")[])] | values] | join(",")' "$RUNNER_TEMP/artifacts.json")
           echo "builds=$ids" >> "$GITHUB_OUTPUT"
 
   # hil.yml's hil-run with this branch's harness, roster and agentrc pin, and the fork's firmware alone
@@ -223,10 +220,11 @@ jobs:
           echo "G=$dir/skills/hil/scripts/gh_pr_comment.py" >> "$GITHUB_ENV"
 
       - name: Download the selection
+        if: needs.plan.outputs.selection != ''
         continue-on-error: true
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: hil-selection
+          artifact-ids: ${{ needs.plan.outputs.selection }}
           path: ${{ runner.temp }}/selection
           run-id: ${{ env.RUN_ID }}
           github-token: ${{ github.token }}
