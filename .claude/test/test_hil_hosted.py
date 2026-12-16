@@ -519,7 +519,7 @@ class Hosted(unittest.TestCase):
   def test_a_batterys_input_copies_are_removed_and_its_evidence_stays(self):
     board = 'stm32h743nucleo'
     mock.patch.object(ht, 'check_flasher').start()
-    mock.patch.object(ht.shutil, 'which', return_value='/usr/bin/mcopy').start()
+    mock.patch.object(ht, 'prove_confinement').start()
     self.fork_images(board)
     record = hh.admit(self.hosted / board, board, str(self.roster), self.out, firmware_only=True)
     run = self.out / board / 'run-1'
