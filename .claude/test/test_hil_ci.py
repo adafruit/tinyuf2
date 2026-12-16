@@ -791,10 +791,16 @@ class Stubbed(unittest.TestCase):
           self.assertIn('hosted_fault', r.stderr)
           self.assertEqual(output.read_text(), '', 'a rejected fault selects nothing')
 
-def workflow_job(name):
-  """The text of hil.yml's job `name`, up to the next job."""
-  text = (ROOT / '.github' / 'workflows' / 'hil.yml').read_text()
+def workflow_job(name, flow='hil.yml'):
+  """The text of the job `name` of the workflow `flow`, up to the next job."""
+  text = (ROOT / '.github' / 'workflows' / flow).read_text()
   return re.search(rf'\n  {name}:\n((?:    .*\n|\n)+)', text).group(1)
+
+
+def job_if(flow, name):
+  """The whole `if:` of the job `name` of `flow`, its whitespace normalised."""
+  found, = re.findall(r'^    if: (?:>-\n)?(.*\n(?:      .*\n)*)', workflow_job(name, flow), re.M)
+  return ' '.join(found.split())
 
 
 class Roster(unittest.TestCase):
@@ -869,6 +875,16 @@ class Workflow(unittest.TestCase):
     self.assertIn('name: hil-build-${{ matrix.board }}\n', leg)
     self.assertIn('if-no-files-found: error\n          overwrite: true\n', leg)
 
+  def test_a_slow_leg_fails_at_a_step_before_its_job_is_cancelled(self):
+    """Only a step's own limit ends a leg as a failure; at the job's the run is `cancelled`, which hil_comment.yml skips."""
+    head, *steps = re.split(r'(?m)^      - ', workflow_job('hil-build'))
+    limit = {s.splitlines()[0]: re.findall(r'^        timeout-minutes: (\d+)$', s, re.M) for s in steps}
+    self.assertEqual([s for s, t in limit.items() if not t],   # each only names a version
+                     ["name: The cmake board's toolchain", "name: CI's ESP-IDF image version"])
+    for other in ('name: Set up ESP-IDF', 'name: Set up the cmake toolchain'):   # a leg runs one of them
+      total = sum(int(t[0]) for s, t in limit.items() if t and s != other)
+      self.assertLess(total, int(re.search(r'^    timeout-minutes: (\d+)$', head, re.M).group(1)))
+
   def test_the_idf_leg_sets_up_the_image_hil_hosted_names_and_fails_on_any_other(self):
     m = re.search(r"- name: CI's ESP-IDF image version\n(?:        .*\n)*?        run: \|\n((?:          .*\n)+)",
                   workflow_job('hil-build'))
@@ -891,7 +907,6 @@ class Workflow(unittest.TestCase):
     directory and admits each board from its own <board>/ there; a board with none is not-run."""
     rig = workflow_job('hil-run')
     self.assertIn('    needs: [select, hil-build]\n', rig)
-    self.assertIn("${{ !cancelled() && needs.select.result == 'success' && needs.select.outputs.boards != '' &&", rig)
     self.assertIn('          pattern: hil-build-*\n          merge-multiple: true\n          path: ${{ runner.temp }}/hil-build\n',
                   rig)
     self.assertIn('--out "$HIL_OUT" --hosted "$RUNNER_TEMP/hil-build"\n', rig)
@@ -902,8 +917,16 @@ class Workflow(unittest.TestCase):
     flows = ROOT / '.github' / 'workflows'
     hil, comment = (flows / 'hil.yml').read_text(), (flows / 'hil_comment.yml').read_text()
     self.assertNotIn('actions/download-artifact@v', comment)   # pinned by commit: the file's header says why
-    rig = workflow_job('hil-run')
-    self.assertIn('github.event.pull_request.head.repo.full_name == github.repository', rig[:rig.index('runs-on:')])
+    self.assertEqual(job_if('hil.yml', 'hil-run'),
+                     "${{ !cancelled() && needs.select.result == 'success' && needs.select.outputs.boards != '' && "
+                     "(github.event_name != 'pull_request' || "
+                     'github.event.pull_request.head.repo.full_name == github.repository) }}')
+    self.assertEqual(job_if('hil_comment.yml', 'plan'),
+                     "github.event.workflow_run.event == 'pull_request' && github.repository == 'adafruit/tinyuf2' && "
+                     'github.event.workflow_run.head_repository.full_name != github.repository && '
+                     "github.event.workflow_run.conclusion != 'cancelled'")
+    self.assertEqual(job_if('hil_comment.yml', 'hil-run-fork'),
+                     "needs.plan.outputs.number != '' && needs.plan.outputs.boards != ''")
     self.assertEqual((hil.count('self-hosted'), comment.count('self-hosted')), (1, 1))
     job = comment[comment.index('\n  hil-run-fork:\n'):comment.index('\n  hil-comment:\n')]
     self.assertIn('hil_ci.py --firmware-only', job)
