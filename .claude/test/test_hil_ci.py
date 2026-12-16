@@ -428,7 +428,7 @@ class Stubbed(unittest.TestCase):
     body = re.search(r'\n        id: views\n(?:        .*\n)*?        run: \|\n((?:          .*\n)+)', text).group(1)
     output = self.tmp / 'github-output'
     output.write_text('')
-    subprocess.run(['bash', '--noprofile', '--norc', '-eo', 'pipefail', '-c', textwrap.dedent(body)], check=True,
+    subprocess.run(['bash', '-e', '-c', textwrap.dedent(body)], check=True,
                    env=dict(os.environ, HIL_OUT=str(out), GITHUB_OUTPUT=str(output)))
     return dict(ln.split('=', 1) for ln in output.read_text().splitlines())['exclude']
 
@@ -948,8 +948,7 @@ class Workflow(unittest.TestCase):
         (d / 'python3').chmod(0o755)
         log = d / 'calls.log'
         base = {k: v for k, v in os.environ.items() if not k.startswith(('GIT_', 'GITHUB_'))}
-        r = subprocess.run(['bash', '-eo', 'pipefail', '-c', textwrap.dedent(m.group(1))], cwd=ROOT,
-                           capture_output=True, text=True,
+        r = subprocess.run(['bash', '-e', '-c', textwrap.dedent(m.group(1))], cwd=ROOT, capture_output=True, text=True,
                            env=dict(base, PATH=f'{d}:{os.environ["PATH"]}', LOG=str(log), RUNNER_TEMP=str(d / 'temp'),
                                     BOARD=board, FAULT=fault, GITHUB_RUN_ATTEMPT=attempt))
         self.assertEqual(r.returncode, 1 if fails else 0, r.stdout + r.stderr)

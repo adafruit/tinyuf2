@@ -299,6 +299,9 @@ print(os.environ["G_SAYS"])
 sys.exit(int(os.environ["G_EXIT"]))
 '''
 
+# the runner's command by a step's `shell:` key: pipefail only where the step names bash
+SHELLS = {None: ['bash', '-e'], 'bash': ['bash', '--noprofile', '--norc', '-eo', 'pipefail']}
+
 
 class Cli(unittest.TestCase):
   def setUp(self):
@@ -338,11 +341,12 @@ class Cli(unittest.TestCase):
   def step(self, name, flow='hil.yml', **env):
     """Step `name` of the workflow `flow` run as the runner runs it: (exit, its GITHUB_OUTPUT, its stdout)."""
     text = (ROOT / '.github' / 'workflows' / flow).read_text()
-    body = re.search(rf'\n      - name: {re.escape(name)}\n(?:        .*\n)*?        run: \|\n((?:          .*\n)+)',
-                     text).group(1)
+    step = re.search(rf'\n      - name: {re.escape(name)}\n((?:        .*\n)+)', text).group(1)
+    body = re.search(r'^        run: \|\n((?:          .*\n)+)', step, re.M).group(1)
+    shell = re.search(r'^        shell: (\S+)', step, re.M)
     output = self.tmp / 'github-output'
     output.write_text('')
-    p = subprocess.run(['bash', '--noprofile', '--norc', '-eo', 'pipefail', '-c', textwrap.dedent(body)], cwd=ROOT,
+    p = subprocess.run([*SHELLS[shell and shell.group(1)], '-c', textwrap.dedent(body)], cwd=ROOT,
                        env=dict(self.env, GITHUB_OUTPUT=str(output), **env), capture_output=True, text=True)
     return p.returncode, output.read_text(), p.stdout
 
