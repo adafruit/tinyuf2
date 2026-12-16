@@ -227,11 +227,9 @@ jobs:
       # name, PRs sharing the head, are they told apart by it
       - name: Post the report
         run: |
-          named=()
-          if [ "$BY_TITLE" = true ]; then named=(--run-name "HIL PR #$PR"); fi
           if why=$(python3 "$G" post --repo "$GITHUB_REPOSITORY" --pr "$PR" --header hil-report \
                      --body-file "$RUNNER_TEMP/comment.md" --run-id "$RUN_ID" --attempt "$RUN_ATTEMPT" \
-                     --head-sha "$HEAD_SHA" --workflow hil.yml "${named[@]}" 2>&1); then
+                     --head-sha "$HEAD_SHA" --workflow hil.yml ${BY_TITLE:+--run-name "HIL PR #$PR"} 2>&1); then
             echo "$why"
           else
             code=$?
