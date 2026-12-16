@@ -515,6 +515,28 @@ class Hosted(unittest.TestCase):
         self.assertEqual([p for p in self.out.iterdir() if p.is_dir()], [])
         self.assertEqual((self.out / f'{board}.admit-stderr.txt').read_text(), 'late')
 
+  def test_a_batterys_input_copies_are_removed_and_its_evidence_stays(self):
+    board = 'stm32h743nucleo'
+    mock.patch.object(ht, 'check_flasher').start()
+    mock.patch.object(ht.shutil, 'which', return_value='/usr/bin/mcopy').start()
+    self.fork_images(board)
+    record = hh.admit(self.hosted / board, board, str(self.roster), self.out, firmware_only=True)
+    run = self.out / board / 'run-1'
+    run.mkdir(parents=True)
+    b = ht.select_route(ht.load_board(self.roster, board), None)
+    self.addCleanup(ht.pin_records)
+    ht.pin_records(record)
+    facts = ht.board_layout(record, b, run, firmware_only=True)
+    ht.admit_record(record, b, facts, run)
+    ht.fixture_uf2(b, facts, b'', run)
+    self.assertEqual({p.name for p in run.iterdir()},
+                     {'facts', 'record', f'hex-{tbf.BOOT:x}.bin', 'app.bin', 'app.uf2'})
+    evidence = {'hil_report.json', 'hil_report.md', 'hil.log', 'readback-1.bin'}
+    for name in evidence:
+      (run / name).write_text('x')
+    hil_ci.drop_copies(self.out / board)
+    self.assertEqual({p.name for p in run.iterdir()}, evidence)
+
   def test_a_forks_build_that_is_not_its_records_or_not_this_boards_refuses(self):
     def row(**over):
       return lambda rec: rec['boards'][0].update(over)

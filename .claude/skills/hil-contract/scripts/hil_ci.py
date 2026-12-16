@@ -32,6 +32,7 @@ said, an unfinished CI run, an older helper's cleanup holder, a process on the b
 tinyuf2 left still running).
 """
 import argparse
+import contextlib
 import json
 import os
 import shutil
@@ -60,7 +61,8 @@ FORK_ADMIT_TIMEOUT = 300   # seconds; hil_hosted.py limits its own CPU time belo
 FORK_ADMIT_LOG = 64 << 10   # bytes kept of its stderr, the last ones
 PRUNE_DAYS = 30
 ADMIT_WORK = 'admit-work-'   # prefix of hil_hosted.py's work directories in `--out`
-RUN_COPIES = ('facts', 'record')   # in a run directory: hil_test.py's copies of the build's files, its ELFs among them
+# in a run directory: hil_test.py's copies of the build's files, its ELFs among them, and the images it makes
+RUN_COPIES = ('facts', 'record', 'hex-*.bin', 'app.*', '*.uf2')
 # never given a fork's firmware: the rig's other users boot these through the TinyUF2 a battery leaves and never rewrite
 # it (Adafruit_TinyUSB_Arduino, ArduinoCore-samd and tinyusb flash metro_m4_express from 0x4000 up)
 KEPT_BOOTLOADER = ('metro_m4_express',)
@@ -127,8 +129,12 @@ def prune(state, keep, days=PRUNE_DAYS):
 def drop_copies(where):
   """Remove each run directory's RUN_COPIES under `where`: a fork's could fill the state directory trusted runs need."""
   for d in where.glob('run-*'):
-    for name in RUN_COPIES:
-      shutil.rmtree(d / name, ignore_errors=True)
+    for p in (p for pattern in RUN_COPIES for p in d.glob(pattern)):
+      if p.is_dir():
+        shutil.rmtree(p, ignore_errors=True)
+      else:
+        with contextlib.suppress(OSError):
+          p.unlink()
 
 
 def unbuilt(board, hosted):
