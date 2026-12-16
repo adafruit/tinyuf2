@@ -84,11 +84,12 @@ jobs:
       # runner takes a ##[command] anywhere in a logged line. Here, since the farm's hosts are not provisioned with gh
       - name: The builds of those boards
         id: builds
-        continue-on-error: true
+        if: steps.boards.outputs.boards != ''
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_ID: ${{ github.event.workflow_run.id }}
           BOARDS: ${{ steps.boards.outputs.boards }}
+        shell: bash   # -o pipefail: a failed lookup fails plan, so a re-run of failed jobs repeats it
         run: |
           ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/artifacts?per_page=100" |
                   jq -rs '(env.BOARDS | split(" ") | map("hil-build-" + .)) as $names |

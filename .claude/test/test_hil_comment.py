@@ -452,7 +452,6 @@ class Cli(unittest.TestCase):
          (0, 'builds=5\n')),
         ('no match', 'a b', [hostile], (0, 'builds=\n')),
         ('no artifact', 'a b', [[]], (0, 'builds=\n')),
-        ('no board', '', [[*hostile, (1, 'hil-build-a')]], (0, 'builds=\n')),
         ('no answer', 'a b', [], (1, ''))):
       with self.subTest(what):
         doc = ''.join(json.dumps({'total_count': 9, 'artifacts': [{'id': i, 'name': n} for i, n in page]})
@@ -461,6 +460,9 @@ class Cli(unittest.TestCase):
                                    PAGES=doc, PATH=f'{self.tmp}:{os.environ["PATH"]}'), (*want, ''))
     text = (ROOT / '.github' / 'workflows' / 'hil_comment.yml').read_text()
     self.assertIn('      builds: ${{ steps.builds.outputs.builds }}\n', text)
+    lookup = re.search(r'\n      - name: The builds of those boards\n((?:        .*\n)+)', text).group(1)
+    self.assertIn("        if: steps.boards.outputs.boards != ''\n", lookup)
+    self.assertNotIn('continue-on-error', lookup)   # a failed lookup fails plan: a re-run repeats it
     fetch = re.search(r"\n      - name: Fetch the fork's builds\n((?:        .*\n)+)", text).group(1)
     self.assertIn("        if: needs.plan.outputs.builds != ''\n", fetch)   # no id is every artifact to the action
     self.assertIn('          artifact-ids: ${{ needs.plan.outputs.builds }}\n', fetch)
