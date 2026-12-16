@@ -2439,6 +2439,18 @@ class Fixture(Tmp):
   def test_a_new_nonce_changes_the_payload(self):
     self.assertNotEqual(ht.fixture(self.facts, b'm' * 16)['image'], self.fx['image'])
 
+  def test_the_fixture_fits_its_app_and_the_flash_to_the_last_byte_of_its_last_block(self):
+    facts, (device, limits) = self.facts, next(iter(ht.FLASH_LIMITS.items()))
+    end = facts['appStart'] + -(-len(self.fx['image']) // 256) * 256
+    def blocks(app_end, flash_end):
+      with mock.patch.dict(ht.FLASH_LIMITS, {device: (limits[0], flash_end)}):
+        return ht.fixture_uf2({'app': (facts['appStart'], app_end), 'device': device}, facts, b'n' * 16, self.tmp)[3]
+    self.assertEqual(blocks(end, end), (end - facts['appStart']) // 256)
+    with self.assertRaisesRegex(ht.Refused, f'fixture UF2: address {end - 1:#x} is outside'):
+      blocks(end - 1, end)
+    with self.assertRaisesRegex(ht.Refused, 'fixture UF2: data .* leaves the flash limits'):
+      blocks(end, end - 1)
+
   def test_uf2_stays_in_the_app_range_and_writes_nothing_into_lib_uf2(self):
     _, uf2 = ht.make_uf2(self.fx['image'], self.facts['appStart'], self.facts['family'], self.tmp)
     blocks = ht.parse_uf2(uf2.read_bytes())

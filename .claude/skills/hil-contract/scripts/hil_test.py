@@ -547,15 +547,11 @@ def make_uf2(img, base, family, workdir):
 
 def fixture_uf2(board, facts, nonce, workdir):
   """The fixture as `board`'s copy step writes it, in its family and inside its app: (fixture, BIN, UF2, block count)."""
-  fix = fixture(facts, nonce)
-  app_bin, app_uf2 = make_uf2(fix['image'], facts['appStart'], facts['family'], workdir)
-  blocks = parse_uf2(app_uf2.read_bytes())
-  payload = {}
-  for bl in blocks:
-    if bl['family'] != facts['family'] or not bl['flags'] & UF2_FLAG_FAMILY:
-      raise Refused('generated UF2 has the wrong family')
-    payload.update({bl['addr'] + i: x for i, x in enumerate(bl['data'])})
-  check_ranges(payload, [board['app']], FLASH_LIMITS[board['device']], 'fixture UF2')
+  fix, start = fixture(facts, nonce), facts['appStart']
+  app_bin, app_uf2 = make_uf2(fix['image'], start, facts['family'], workdir)
+  blocks = contiguous_uf2(app_uf2, facts['family'], start, 'fixture UF2')
+  check_ranges({start: 0, start + 256 * len(blocks) - 1: 0}, [board['app']], FLASH_LIMITS[board['device']],
+               'fixture UF2')
   return fix, app_bin, app_uf2, len(blocks)
 
 
