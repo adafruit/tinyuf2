@@ -30,6 +30,7 @@ import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -130,6 +131,18 @@ UPDATE_PORTS = {'mimxrt10xx'}
 # the interrupt's raw write (SKILL.md Update, step 5): its alternating passes, its byte offset on the drive (TinyUF2
 # takes a UF2 block anywhere: src/ghostfat.c uf2_write_block) and the child's bound in s
 INTERRUPT_PASSES, INTERRUPT_OFFSET, INTERRUPT_TIMEOUT = 25, 0x100000, 120
+CONFINED_FILES = ('/etc/ld.so.cache', '/etc/mtools.conf', '/etc/localtime')   # what mcopy reads beside /usr
+# x86-64 system calls that reach past setpriv's landlock rules, which cover no socket (another user's openocd on this
+# host runs commands for whoever connects), no file metadata, no signal, no other process's scheduling and no IPC object
+DENIED_SYSCALLS = (41, 53, 425,                               # socket, socketpair, io_uring_setup
+                   90, 91, 268, 452, 92, 93, 94, 260,         # chmod, fchmod, fchmodat, fchmodat2, *chown*
+                   188, 189, 190, 463, 197, 198, 199, 466,    # *setxattr*, *removexattr*
+                   132, 235, 261, 280, 469,                   # utime, utimes, futimesat, utimensat, file_setattr
+                   62, 129, 200, 234, 297, 424,               # kill, *sigqueueinfo, tkill, tgkill, pidfd_send_signal
+                   141, 142, 144, 203, 251, 314,              # setpriority, sched_set*, ioprio_set
+                   29, 30, 31, 64, 65, 66, 220,               # SysV shm*, sem*
+                   68, 69, 70, 71, 240, 241)                  # SysV msg*, mq_open, mq_unlink
+PRLIMIT64, FCNTL, FCNTL_OWNER = 302, 72, (8, 15)              # F_SETOWN, F_SETOWN_EX: whom O_ASYNC signals
 # every block reaches the device before the write returns (O_DIRECT is Linux's, as is the runner)
 WRITE_FLAGS = os.O_WRONLY | getattr(os, 'O_DIRECT', 0) | os.O_SYNC
 JLINK_CONNECTED = r'(?m)^Cortex-M\w+ identified\.$'
@@ -578,22 +591,68 @@ def registering():
       raise Interrupted(f'interrupted by {signal.Signals(signum).name}')
 
 
-def spawn(cmd, log, timeout, cwd=None, stderr_to_log=False, env=None):
+def syscall_filter():
+  """The seccomp filter (classic BPF) under which DENIED_SYSCALLS, any call of another ABI (i386, x32), whose numbers
+  differ, prlimit64 on a pid (glibc starts with one on 0, itself) and an fcntl of FCNTL_OWNER fail with EPERM."""
+  load, equal, at_least, ret = 0x20, 0x15, 0x35, 0x06   # BPF_LD|W|ABS, BPF_JMP|JEQ|K, BPF_JMP|JGE|K, BPF_RET|K
+  code = [(load, 0, 0, 4), (equal, 0, 'deny', 0xC000003E),     # seccomp_data.arch is AUDIT_ARCH_X86_64
+          (load, 0, 0, 0), (at_least, 'deny', 0, 0x40000000),  # seccomp_data.nr, not __X32_SYSCALL_BIT
+          *((equal, 'deny', 0, nr) for nr in DENIED_SYSCALLS),
+          # the low half of args[0] and args[1]: the kernel takes a pid and a cmd as 32 bits
+          (equal, 0, 2, PRLIMIT64), (load, 0, 0, 16), (equal, 'allow', 'deny', 0),
+          (equal, 0, 'allow', FCNTL), (load, 0, 0, 24), *((equal, 'deny', 0, cmd) for cmd in FCNTL_OWNER),
+          (ret, 0, 0, 0x7FFF0000), (ret, 0, 0, 0x00050000 | errno.EPERM)]   # SECCOMP_RET_ALLOW, SECCOMP_RET_ERRNO
+  verdict = {'allow': len(code) - 2, 'deny': len(code) - 1}   # jumps count from the next instruction
+  return b''.join(struct.pack('<HBBI', op, *(verdict[j] - i - 1 if j in verdict else j for j in (jt, jf)), k)
+                  for i, (op, jt, jf, k) in enumerate(code))
+
+
+def confined(cmd, dev, source, scratch, seccomp):
+  """`cmd` behind util-linux setpriv, which execs it only once all of this holds: no new privileges, the filter file
+  `seccomp`, and of the file system only /usr, CONFINED_FILES and the file `source` to read, the device node `dev` to
+  read and write, and the dir `scratch` for plain files and dirs."""
+  rules = [('execute,read-file,read-dir', '/usr'), *(('read-file', f) for f in CONFINED_FILES if os.path.exists(f)),
+           ('read-file', source), ('read-file,write-file', dev),
+           ('read-file,read-dir,write-file,truncate,make-reg,make-dir,remove-file,remove-dir', scratch)]
+  return ['setpriv', '--no-new-privs', '--seccomp-filter', str(seccomp), '--landlock-access', 'fs',
+          *(a for access, path in rules for a in ('--landlock-rule', f'path-beneath:{access}:{path}')), '--', *cmd]
+
+
+def prove_confinement(log):
+  """Refused unless mcopy starts confined on this host: Battery.copy never runs it otherwise."""
+  try:
+    code, out = spawn(['mcopy', '--version'], log, 10, confine=(os.devnull, os.devnull))
+  except (SpawnTimeout, OSError) as e:
+    code, out = None, f'{type(e).__name__}: {e}'
+  if code != 0 or 'GNU mtools' not in out:
+    raise Refused('mcopy does not start confined (util-linux setpriv with landlock on x86-64, SKILL.md Execution): '
+                  f'exit {code}: {out.strip()[-200:]}')
+
+
+def spawn(cmd, log, timeout, cwd=None, stderr_to_log=False, env=None, confine=None):
   """Run a child in its own process group with a bound; a child that survives SIGKILL (D state on a
   stuck USB device) is left in CHILDREN for cleanup to see. Children spawned during cleanup inherit its
   blocked SIGTERM and SIGINT, so only SIGKILL (reap) may be relied on to end them. With `stderr_to_log`, the
   child's stderr goes to the log only and the output returned is its stdout. `env` adds to the environment.
-  A timeout raises SpawnTimeout and an interruption Interrupted, each carrying the output so far."""
-  return collect(launch(cmd, log, cwd, stderr_to_log, env), cmd, log, timeout)
+  A timeout raises SpawnTimeout and an interruption Interrupted, each carrying the output so far. With `confine`, a
+  (device node, source file) pair, the child is confined() to them and a private TMPDIR removed afterwards."""
+  if confine is None:
+    return collect(launch(cmd, log, cwd, stderr_to_log, env), cmd, log, timeout)
+  with tempfile.TemporaryDirectory(prefix='hil-dut-', ignore_cleanup_errors=True) as scratch:
+    seccomp = Path(scratch, 'seccomp.bpf')
+    seccomp.write_bytes(syscall_filter())
+    p = launch(confined(cmd, *confine, scratch, seccomp), log, cwd, stderr_to_log, {**(env or {}), 'TMPDIR': scratch},
+               stdin=subprocess.DEVNULL)   # an inherited one is out of landlock's reach
+    return collect(p, cmd, log, timeout)
 
 
-def launch(cmd, log, cwd=None, stderr_to_log=False, env=None):
+def launch(cmd, log, cwd=None, stderr_to_log=False, env=None, stdin=None):
   """spawn()'s child started, tracked in CHILDREN, not waited for: collect() ends it."""
   with open(log, 'a') as f:
     f.write('$ ' + ' '.join([f'{k}={v}' for k, v in (env or {}).items()] + list(map(str, cmd))) + '\n')
     f.flush()
     with registering():
-      p = subprocess.Popen([str(c) for c in cmd], stdout=subprocess.PIPE,
+      p = subprocess.Popen([str(c) for c in cmd], stdin=stdin, stdout=subprocess.PIPE,
                            stderr=f if stderr_to_log else subprocess.STDOUT, text=True, errors='replace',
                            start_new_session=True, cwd=cwd, env=env and {**os.environ, **env})
       CHILDREN.append(p)
@@ -2485,7 +2544,8 @@ class Battery:
     """`leaves` False is an in-place update's copy (update_to): its flush is evidence only, and the drive's version
     read back afterwards, never DFU leaving, is the criterion."""
     dev = block_device(self.usb_path)
-    code, out = spawn(['mcopy', '-o', '-i', dev, uf2, '::APP.UF2'], self.log, 60)
+    # mcopy parses the drive the board's firmware serves, a fork's included
+    code, out = spawn(['mcopy', '-o', '-i', dev, uf2, '::APP.UF2'], self.log, 60, confine=(dev, uf2))
     if code:
       raise StepFail('mcopy failed', {'tail': out.strip().splitlines()[-5:]})
     # fsync of this node waits on this device's writeback only; a host-wide sync waits on every drive's (#552)
@@ -3439,6 +3499,7 @@ def admit_record(record_path, board, facts, workdir):
     check_bootloader_bin(files['bin'], board, facts, 'candidate')
   if shutil.which('mcopy') is None:
     raise Refused('mcopy must be on PATH')
+  prove_confinement(workdir / 'hil.log')
   check_flasher(board)
   return files, fw
 

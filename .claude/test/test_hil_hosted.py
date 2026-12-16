@@ -441,6 +441,7 @@ class Hosted(unittest.TestCase):
     board = 'stm32h743nucleo'
     mock.patch.object(ht, 'check_flasher').start()   # the host's tools
     mock.patch.object(ht.shutil, 'which', return_value='/usr/bin/mcopy').start()
+    mock.patch.object(ht, 'prove_confinement').start()
     fixture = mock.patch.object(ht, 'fixture', wraps=ht.fixture).start()
 
     def admit():

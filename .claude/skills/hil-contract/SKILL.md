@@ -102,6 +102,8 @@ On an Espressif board, each esptool connection is a child of the runner, and so 
 6. **recopy:** a copy with a fresh nonce boots the app again.
 7. **cleanup:** as on a J-Link board, with the install as in step 1: the preserved regions' MD5s after the writes, and again after the blinky copy, must equal the run's snapshot (a recovery takes it from the failed report's `snapshot`; a manual `restore` takes its own first). A mismatch fails the cleanup (Recovery, exit 4).
 
+`mcopy` parses the drive the board's firmware serves, so every copy of it runs confined, whoever built that firmware (`hil_test.py` `confined`): util-linux `setpriv` sets no-new-privileges, a seccomp filter and landlock rules, then execs it. It reads `/usr`, three files of `/etc` and the UF2 it copies, writes only the board's drive and a private temporary dir removed afterwards, and opens no socket, signals no other process and changes no file's mode, owner or times. One its drive took over still has its environment, that drive's ioctls and its output in `hil.log`, and can use up CPU, memory or disk until its bound. `run`, `install` and `restore` refuse, exit 2 and before any hardware access, on a host where `mcopy` does not start confined (no `setpriv` with landlock, not x86-64); it never runs otherwise. The runner's own Python FAT reader, the USB helpers and the probe tools are not confined.
+
 `--fail-at <step>` exists only for acceptance: it fails that step to exercise cleanup.
 
 ### Update
