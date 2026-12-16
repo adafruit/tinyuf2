@@ -495,11 +495,11 @@ class Stubbed(unittest.TestCase):
   def test_no_text_of_a_forks_record_renders_in_the_summary(self):
     for detail, shown in (('![x](https://e.invalid/p.svg) [l](https://e.invalid) a|b\n<img src=x>',
                            '`![x](https://e.invalid/p.svg) [l](https://e.invalid) a/b <img src=x>`'),
-                          ('`` ![x](y) `', '``` `` ![x](y) ` ```')):   # no fence of its own closes the span
+                          ('`` ![x](y) `', "`'' ![x](y) '`")):   # no backtick of its own closes the span
       with self.subTest(detail):
         r = {'board': BOARD, 'verdict': 'not-run', 'detail': detail, 'sharedVerdict': 'blocker', 'sharedDetail': 'a`b'}
         self.assertEqual(hil_ci.summary([r], 'ci.json').splitlines()[-1],
-                         f'| {BOARD} | not-run | {shown} | ``blocker: a`b`` |')
+                         f'| {BOARD} | not-run | {shown} | `blocker: a\'b` |')
 
   def test_a_run_without_a_report_is_a_blocker(self):
     self.assertEqual(run_report.verdict(137, None, BOARD)[0], 'blocker')

@@ -33,7 +33,6 @@ tinyuf2 left still running).
 import argparse
 import json
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -308,10 +307,8 @@ def summary(rows, roster):
   differs or the report could not be prepared. Details are shown as code spans: a fork's record reaches them. agentrc's
   literal() is not used, since this is written without a usable agentrc too."""
   def cell(text):
-    text = ' '.join(text.replace('|', '/').split())
-    fence = '`' * (max(map(len, re.findall('`+', text)), default=0) + 1)
-    pad = ' ' if '`' in (text[:1], text[-1:]) else ''
-    return text and f'{fence}{pad}{text}{pad}{fence}'
+    text = ' '.join(text.replace('|', '/').replace('`', "'").split())
+    return text and f'`{text}`'
 
   def shared(r):
     if 'sharedVerdict' not in r or (r['sharedVerdict'] == r['verdict'] and not r['sharedDetail'].startswith(UNPREPARED)):

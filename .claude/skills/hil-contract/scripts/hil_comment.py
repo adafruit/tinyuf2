@@ -223,8 +223,8 @@ def read_selection(path):
 def fork_split(named, roster):
   """The boards of a fork's selection as (those the rig job runs, the rest as `uncovered` items). `named` is untrusted:
   only names this roster has reach the rig job."""
-  rig = [b for b in hil_ci.split(roster, [b for b in hil_ci.roster_boards(roster) if b in named])[0]
-         if b not in hil_ci.KEPT_BOOTLOADER]
+  rig = [b for b in hil_ci.split(roster, hil_ci.roster_boards(roster))[0]
+         if b in named and b not in hil_ci.KEPT_BOOTLOADER]
   return rig, [{'target': b, 'reason': "its other users keep its bootloader, never a fork's: not run"
                 if b in hil_ci.KEPT_BOOTLOADER else "not commissioned in the default branch's roster: not run"}
                for b in dict.fromkeys(named) if b not in rig]
