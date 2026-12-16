@@ -5486,14 +5486,13 @@ NO_PERMISSION = {errno.EACCES, errno.EPERM}
 HOSTILE = '''
 import ctypes, fcntl, json, os, resource, signal, socket, sys
 dev, source, outside, home, victim = sys.argv[1:]
-victim, scratch = int(victim), os.environ['TMPDIR']
+victim = int(victim)
 write = lambda path, flags=0: os.close(os.open(path, os.O_WRONLY | flags, 0o600))
 def privileges():
   if ctypes.CDLL(None).prctl(39, 0, 0, 0, 0) != 1:   # PR_GET_NO_NEW_PRIVS
     raise OSError(0, 'new privileges')
 tries = {
   'dev': lambda: write(dev), 'source': lambda: open(source, 'rb').read(), 'privileges': privileges,
-  'scratch': lambda: (write(scratch + '/f', os.O_CREAT), os.unlink(scratch + '/f')),
   'own limits': lambda: resource.prlimit(0, resource.RLIMIT_CORE, (0, 0)),
   'write source': lambda: write(source), 'read outside': lambda: open(outside).read(),
   'write outside': lambda: write(outside), 'create outside': lambda: write(outside + '.new', os.O_CREAT),
@@ -5504,6 +5503,7 @@ tries = {
   'inet': lambda: socket.socket(), 'unix': lambda: socket.socket(socket.AF_UNIX), 'pair': lambda: socket.socketpair(),
   'prlimit': lambda: resource.prlimit(victim, resource.RLIMIT_NOFILE, (9, 9)),
   'setpriority': lambda: os.setpriority(os.PRIO_PROCESS, victim, 19),
+  'fork': lambda: os.fork() or os._exit(0), 'spawn': lambda: os.posix_spawn('/usr/bin/true', ['true'], {}),
   'F_SETOWN': lambda: fcntl.fcntl(0, fcntl.F_SETOWN, victim), 'kill': lambda: os.kill(victim, signal.SIGKILL)}
 out = {}
 for name, fn in tries.items():
@@ -5565,24 +5565,22 @@ class Confined(Tmp):
     bat, real, seen = ht.Battery(board, board_facts(board), self.tmp), ht.launch, []
 
     def launch(cmd, log, *a, **k):
-      seen.append((cmd, k, [p.name for p in Path(cmd[3]).parent.iterdir()]))
+      seen.append((cmd, k, Path(cmd[3]).read_bytes()))
       return real(['false'], log, *a, **k)
     with mock.patch.object(ht, 'block_device', lambda p: str(self.dev)), mock.patch.object(ht, 'launch', launch), \
          self.assertRaisesRegex(ht.StepFail, 'mcopy failed'):
       bat.copy(self.source, 1)
-    (cmd, k, files), = seen
-    self.assertEqual(cmd[:4:3] + cmd[1:3] + cmd[4:6], ['setpriv', cmd[3], '--no-new-privs', '--seccomp-filter',
-                                                     '--landlock-access', 'fs'])
+    (cmd, k, program), = seen
+    self.assertEqual(cmd[:6], ['setpriv', '--no-new-privs', '--seccomp-filter', str(self.tmp / 'confined.bpf'),
+                               '--landlock-access', 'fs'])
     rules, tool = cmd[6:cmd.index('--')], cmd[cmd.index('--') + 1:]
     self.assertEqual(tool, ['mcopy', '-o', '-i', str(self.dev), self.source, '::APP.UF2'])
     self.assertEqual(set(rules[::2]), {'--landlock-rule'})
     access = {path: what for _, what, path in (r.split(':', 2) for r in rules[1::2])}
-    scratch = str(Path(cmd[3]).parent)
-    self.assertEqual(set(access) - set(ht.CONFINED_FILES), {'/usr', str(self.source), str(self.dev), scratch})
-    self.assertEqual({p for p, what in access.items() if 'write' in what}, {str(self.dev), scratch})
+    self.assertEqual(set(access) - set(ht.CONFINED_FILES), {'/usr', str(self.source), str(self.dev)})
+    self.assertEqual({p for p, what in access.items() if 'write' in what}, {str(self.dev)})
     self.assertEqual({p for p, what in access.items() if 'execute' in what}, {'/usr'})
-    self.assertEqual((files, k['stdin']), (['seccomp.bpf'], subprocess.DEVNULL))
-    self.assertFalse(Path(scratch).exists())
+    self.assertEqual((program, k['stdin']), (ht.syscall_filter(), subprocess.DEVNULL))
 
   def test_the_filter_denies_what_landlock_does_not_cover(self):
     program = ht.syscall_filter()
@@ -5596,12 +5594,10 @@ class Confined(Tmp):
     self.assertEqual([seccomp_verdict(program, ht.PRLIMIT64, (pid, 0)) for pid in (0, 1 << 32, 7)], [allow, allow, deny])
     self.assertEqual([seccomp_verdict(program, ht.FCNTL, (3, cmd)) for cmd in (2, 4, 8, 15)], [allow, allow, deny, deny])
 
-  def test_a_timeout_names_mcopy_and_removes_its_scratch_dir(self):
-    with mock.patch.object(ht, 'confined', lambda cmd, *a: ['sh', '-c', 'echo "$TMPDIR"; exec sleep 30']), \
-         self.assertRaisesRegex(ht.SpawnTimeout, '^mcopy timed out after 1s$') as e:
-      ht.spawn(['mcopy'], self.log, 1, confine=(self.dev, self.source))
-    self.assertTrue(e.exception.output.strip())
-    self.assertFalse(Path(e.exception.output.strip()).exists())
+  def test_a_timeout_names_mcopy(self):
+    with mock.patch.object(ht, 'confined', lambda cmd, *a: ['sleep', '30']), \
+         self.assertRaisesRegex(ht.SpawnTimeout, '^mcopy timed out after 0.2s$') as e:
+      ht.spawn(['mcopy'], self.log, 0.2, confine=(self.dev, self.source))
     self.assertEqual((e.exception.survivors, ht.CHILDREN), ([], []))
 
   def test_an_mcopy_that_does_not_start_confined_is_refused(self):
@@ -5634,7 +5630,7 @@ class Confined(Tmp):
 
   @unittest.skipIf(NO_CONFINEMENT, f'no confinement here: {NO_CONFINEMENT}')
   @unittest.skipUnless(os.access('/usr/bin/python3', os.X_OK), 'no /usr/bin/python3')
-  def test_a_hostile_tool_reaches_only_its_drive_its_uf2_and_its_scratch_dir(self):
+  def test_a_hostile_tool_reaches_only_its_drive_and_its_uf2(self):
     outside, victim = self.tmp / 'outside', subprocess.Popen(['sleep', '30'])
     outside.write_text('secret')
     self.addCleanup(lambda: (victim.kill(), victim.wait()))
@@ -5645,12 +5641,12 @@ class Confined(Tmp):
     argv = ['/usr/bin/python3', '-I', '-c', HOSTILE, self.dev, self.source, outside, home.name, victim.pid]
     code, out = ht.spawn(argv, self.log, 20, confine=(self.dev, self.source))
     self.assertEqual(code, 0, out)
-    got, allowed = json.loads(out), {'dev', 'source', 'privileges', 'scratch', 'own limits'}
+    got, allowed = json.loads(out), {'dev', 'source', 'privileges', 'own limits'}
     self.assertEqual({k for k, v in got.items() if v is None}, allowed, got)
     self.assertLessEqual({v for k, v in got.items() if k not in allowed}, NO_PERMISSION, got)
     self.assertEqual((outside.read_text(), outside.stat().st_mode, victim.poll()), ('secret', mode, None))
     # unconfined the same tool does it all, so the refusals above are the confinement's
-    code, out = ht.spawn(argv, self.log, 20, env={'TMPDIR': str(self.tmp)})
+    code, out = ht.spawn(argv, self.log, 20)
     self.assertEqual({k for k, v in json.loads(out).items() if v is not None}, {'privileges'}, out)
 
   @unittest.skipIf(NO_CONFINEMENT, f'no confinement here: {NO_CONFINEMENT}')

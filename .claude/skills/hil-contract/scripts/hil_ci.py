@@ -298,16 +298,16 @@ def withhold(where, why, usable):
 
 def settled_cleanup_failure(code, report, board):
   """Whether a battery's report shows that its cleanup failed and nothing of the run is left: exit 4, published and
-  uninterrupted, the board's one row with an explicitly empty survivor list, no session, receipt, probe user, holder
-  or build-lock keeper, and the board's lock ended cleanly. A field that is missing shows nothing."""
+  uninterrupted, the board's one row with an explicitly empty survivor list, the board's lock ended cleanly, and no
+  session, receipt, probe user or build-lock keeper named (fields the runner writes only when there is one)."""
   try:
     row, = report['results']
     cleanup, lock = row['cleanup'], row['lock']
     published = json.loads(Path(report['reportPath']).read_text())
-    left = [d.get(k) for d, keys in ((report, ('reportError', 'inProcessKeeper', 'heldInProcess')),
+    left = [d.get(k) for d, keys in ((report, ('reportError', 'inProcessKeeper')),
                                      (row, ('pendingSessions', 'legacyPending', 'probeUsers', 'recoveryBlocker',
                                             'buildLocksKept')),
-                                     (cleanup, ('receipts', 'heldAfter', 'holder'))) for k in keys]
+                                     (cleanup, ('receipts',))) for k in keys]
     return (code == report['exitCode'] == 4 and published['_hil']['termination'] == 'completed' and
             row['board'] == board and row['ran'] is True and cleanup['pass'] is False and cleanup['survivors'] == [] and
             cleanup['state'] in ('unknown', 'untouched') and lock['endedCleanly'] is True and lock['errors'] == [] and

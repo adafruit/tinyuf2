@@ -30,7 +30,6 @@ import socket
 import struct
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 from pathlib import Path
@@ -133,7 +132,8 @@ UPDATE_PORTS = {'mimxrt10xx'}
 INTERRUPT_PASSES, INTERRUPT_OFFSET, INTERRUPT_TIMEOUT = 25, 0x100000, 120
 CONFINED_FILES = ('/etc/ld.so.cache', '/etc/mtools.conf', '/etc/localtime')   # what mcopy reads beside /usr
 # x86-64 system calls that reach past setpriv's landlock rules, which cover no socket (another user's openocd on this
-# host runs commands for whoever connects), no file metadata, no signal, no other process's scheduling and no IPC object
+# host runs commands for whoever connects), no file metadata, no signal, no other process's scheduling and no IPC object;
+# and those that would leave a process reap() does not find: mcopy starts none
 DENIED_SYSCALLS = (41, 53, 425,                               # socket, socketpair, io_uring_setup
                    90, 91, 268, 452, 92, 93, 94, 260,         # chmod, fchmod, fchmodat, fchmodat2, *chown*
                    188, 189, 190, 463, 197, 198, 199, 466,    # *setxattr*, *removexattr*
@@ -141,7 +141,8 @@ DENIED_SYSCALLS = (41, 53, 425,                               # socket, socketpa
                    62, 129, 200, 234, 297, 424,               # kill, *sigqueueinfo, tkill, tgkill, pidfd_send_signal
                    141, 142, 144, 203, 251, 314,              # setpriority, sched_set*, ioprio_set
                    29, 30, 31, 64, 65, 66, 220,               # SysV shm*, sem*
-                   68, 69, 70, 71, 240, 241)                  # SysV msg*, mq_open, mq_unlink
+                   68, 69, 70, 71, 240, 241,                  # SysV msg*, mq_open, mq_unlink
+                   56, 57, 58, 435, 109, 112)                 # clone, fork, vfork, clone3, setpgid, setsid
 PRLIMIT64, FCNTL, FCNTL_OWNER = 302, 72, (8, 15)              # F_SETOWN, F_SETOWN_EX: whom O_ASYNC signals
 # every block reaches the device before the write returns (O_DIRECT is Linux's, as is the runner)
 WRITE_FLAGS = os.O_WRONLY | getattr(os, 'O_DIRECT', 0) | os.O_SYNC
@@ -607,13 +608,12 @@ def syscall_filter():
                   for i, (op, jt, jf, k) in enumerate(code))
 
 
-def confined(cmd, dev, source, scratch, seccomp):
+def confined(cmd, dev, source, seccomp):
   """`cmd` behind util-linux setpriv, which execs it only once all of this holds: no new privileges, the filter file
-  `seccomp`, and of the file system only /usr, CONFINED_FILES and the file `source` to read, the device node `dev` to
-  read and write, and the dir `scratch` for plain files and dirs."""
+  `seccomp`, and of the file system only /usr, CONFINED_FILES and the file `source` to read, and the device node `dev`
+  to read and write."""
   rules = [('execute,read-file,read-dir', '/usr'), *(('read-file', f) for f in CONFINED_FILES if os.path.exists(f)),
-           ('read-file', source), ('read-file,write-file', dev),
-           ('read-file,read-dir,write-file,truncate,make-reg,make-dir,remove-file,remove-dir', scratch)]
+           ('read-file', source), ('read-file,write-file', dev)]
   return ['setpriv', '--no-new-privs', '--seccomp-filter', str(seccomp), '--landlock-access', 'fs',
           *(a for access, path in rules for a in ('--landlock-rule', f'path-beneath:{access}:{path}')), '--', *cmd]
 
@@ -635,15 +635,14 @@ def spawn(cmd, log, timeout, cwd=None, stderr_to_log=False, env=None, confine=No
   blocked SIGTERM and SIGINT, so only SIGKILL (reap) may be relied on to end them. With `stderr_to_log`, the
   child's stderr goes to the log only and the output returned is its stdout. `env` adds to the environment.
   A timeout raises SpawnTimeout and an interruption Interrupted, each carrying the output so far. With `confine`, a
-  (device node, source file) pair, the child is confined() to them and a private TMPDIR removed afterwards."""
+  (device node, source file) pair, the child is confined() to them, its filter file beside `log`."""
   if confine is None:
     return collect(launch(cmd, log, cwd, stderr_to_log, env), cmd, log, timeout)
-  with tempfile.TemporaryDirectory(prefix='hil-dut-', ignore_cleanup_errors=True) as scratch:
-    seccomp = Path(scratch, 'seccomp.bpf')
-    seccomp.write_bytes(syscall_filter())
-    p = launch(confined(cmd, *confine, scratch, seccomp), log, cwd, stderr_to_log, {**(env or {}), 'TMPDIR': scratch},
-               stdin=subprocess.DEVNULL)   # an inherited one is out of landlock's reach
-    return collect(p, cmd, log, timeout)
+  seccomp = Path(log).with_name('confined.bpf')
+  seccomp.write_bytes(syscall_filter())
+  p = launch(confined(cmd, *confine, seccomp), log, cwd, stderr_to_log, env,
+             stdin=subprocess.DEVNULL)   # an inherited one is out of landlock's reach
+  return collect(p, cmd, log, timeout)
 
 
 def launch(cmd, log, cwd=None, stderr_to_log=False, env=None, stdin=None):
@@ -3497,8 +3496,6 @@ def admit_record(record_path, board, facts, workdir):
       raise Refused(f'{files["hex"]} and {files["bin"]} do not hold the same bytes')
     files['verify'] = verify_images(data, workdir)
     check_bootloader_bin(files['bin'], board, facts, 'candidate')
-  if shutil.which('mcopy') is None:
-    raise Refused('mcopy must be on PATH')
   prove_confinement(workdir / 'hil.log')
   check_flasher(board)
   return files, fw

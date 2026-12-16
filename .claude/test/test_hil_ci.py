@@ -261,14 +261,12 @@ class Stubbed(unittest.TestCase):
         'cleanup result missing': {'row': dict(row, cleanup=less(row['cleanup'], 'pass'))},
         'survivors': cleaned(survivors=survivor), 'survivors missing': {'row': dict(row, cleanup=ENDED)},
         'pending': cleaned(state='pending'), 'state missing': {'row': dict(row, cleanup=less(row['cleanup'], 'state'))},
-        'receipts': cleaned(receipts=['/r']), 'cleanup holder': cleaned(holder={'pid': 9}),
-        'held after': cleaned(heldAfter=True),
+        'receipts': cleaned(receipts=['/r']),
         'pending sessions': {'row': dict(row, pendingSessions=['/r'])},
         'legacy pending': {'row': dict(row, legacyPending=['/r'])},
         'probe users': {'row': dict(row, probeUsers=[{'pid': 5}])},
         'recovery blocker': {'row': dict(row, recoveryBlocker=True)},
         'build lock keeper': {'row': dict(row, buildLocksKept=[{'keeper': {'pid': 5}}])},
-        'in-process holder': {'report': {'exitCode': 4, 'heldInProcess': True}},
         'in-process keeper': {'report': {'exitCode': 4, 'inProcessKeeper': 5}},
         'no lock end': {'row': less(row, 'lock')}, 'unclean lock end': locked(endedCleanly=False),
         'lock errors': locked(errors=['record not cleared']),
@@ -277,13 +275,6 @@ class Stubbed(unittest.TestCase):
       self.assertEqual(run(name, {**failed, **change}, '--firmware-only'), (False, ['run-1']), name)
     self.assertEqual(run('trusted', failed), (False, ['run-1']))
     self.assertEqual(run('no report', {'row': row, 'exit': 4, 'silent': True}, '--firmware-only'), (False, ['run-1']))
-
-  def test_a_settled_cleanup_failure_before_the_battery_held_the_board_leaves_no_marker(self):
-    mock.patch.object(hil_ci, 'fork_record', self.fake_admit).start()
-    mock.patch.object(hil_ci, 'settled_cleanup_failure', return_value=True).start()
-    never = {'row': {'ran': False, 'locked': True, 'recoveryBlocker': True}, 'exit': 4}
-    self.assertEqual(self.main('--board', BOARD, '--firmware-only', battery=never), 2)
-    self.assertFalse((self.out / f'{BOARD}.started').exists() or (self.out / f'{BOARD}.done').exists())
 
   def test_a_refusals_lock_end_reaches_the_summary_and_its_detail(self):
     lock = dict(LOGGED, endedCleanly=False, failureLogged=None, describe='B: lock released, errors: record not cleared')
