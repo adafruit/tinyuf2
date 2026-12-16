@@ -58,6 +58,7 @@ static volatile uint32_t _timer_count = 0;
 //--------------------------------------------------------------------+
 static bool check_dfu_mode(void);
 
+// fork HIL proof, not for merging
 int main(void) {
   board_init();
   if (board_init2) {

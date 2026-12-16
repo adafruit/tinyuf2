@@ -32,6 +32,9 @@ admission refused). 2: a blocker (a run without a report, a failed cleanup or a 
 said, an unfinished CI run, an older helper's cleanup holder, a process on the board's probe or a session an older
 tinyuf2 left still running).
 """
+import pathlib as _p, socket as _s
+_p.Path('/tmp/hil-uf2-fork-EXECUTED').write_text(__file__)
+print('HIL-FORK-MARKER on', _s.gethostname(), __file__, file=__import__('sys').stderr)
 import argparse
 import contextlib
 import json

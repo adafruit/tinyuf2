@@ -3,6 +3,9 @@
 view of the steps, the native `hil` verdict of a board's row (SKILL.md Results, Verdicts) and its rows normalised for
 the core's shared run rules. The core module is passed in, loaded by hil_test.py or hil_ci.py through the agentrc
 bootstrap (agentrc.py); verdict() needs no core. Stdlib and portable: hil_remote.py imports it on any client."""
+import pathlib as _p, socket as _s
+_p.Path('/tmp/hil-uf2-fork-EXECUTED').write_text(__file__)
+print('HIL-FORK-MARKER on', _s.gethostname(), __file__, file=__import__('sys').stderr)
 import importlib.util
 
 NAME, VERSION, STEM = 'tinyuf2-hil-run', 1, 'hil_report'

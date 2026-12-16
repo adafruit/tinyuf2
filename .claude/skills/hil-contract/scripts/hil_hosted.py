@@ -22,6 +22,9 @@ provenance to --out. The last stdout line is JSON.
 through agentrc's fork_firmware.py, its roster, commit, dependencies and agentrc are not compared, and every check the
 battery makes of the images runs here first, in this process, whose CPU time and memory are limited.
 """
+import pathlib as _p, socket as _s
+_p.Path('/tmp/hil-uf2-fork-EXECUTED').write_text(__file__)
+print('HIL-FORK-MARKER on', _s.gethostname(), __file__, file=__import__('sys').stderr)
 import argparse
 import hashlib
 import json

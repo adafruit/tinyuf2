@@ -2,6 +2,9 @@
 its map, board_facts.o (board_facts.c compiled with the bootloader's compile command), the blinky app's ELF and map,
 and the BIN and HEX they are checked against. Every fact is the build's, never re-derived from source text; a fact
 that cannot be established refuses."""
+import pathlib as _p, socket as _s
+_p.Path('/tmp/hil-uf2-fork-EXECUTED').write_text(__file__)
+print('HIL-FORK-MARKER on', _s.gethostname(), __file__, file=__import__('sys').stderr)
 import re
 import struct
 from pathlib import Path
