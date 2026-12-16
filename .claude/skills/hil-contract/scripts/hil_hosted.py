@@ -166,7 +166,7 @@ def check_images(record, b, out):
       facts = ht.board_layout(record, b, Path(work), firmware_only=True)
       ht.admit_record(record, b, facts, Path(work))
       if b['kind'] != 'esp':
-        ht.fixture(facts, b'')
+        ht.fixture_uf2(b, facts, b'', Path(work))
     finally:
       ht.pin_records()
 

@@ -545,6 +545,20 @@ def make_uf2(img, base, family, workdir):
   return src, out
 
 
+def fixture_uf2(board, facts, nonce, workdir):
+  """The fixture as `board`'s copy step writes it, in its family and inside its app: (fixture, BIN, UF2, block count)."""
+  fix = fixture(facts, nonce)
+  app_bin, app_uf2 = make_uf2(fix['image'], facts['appStart'], facts['family'], workdir)
+  blocks = parse_uf2(app_uf2.read_bytes())
+  payload = {}
+  for bl in blocks:
+    if bl['family'] != facts['family'] or not bl['flags'] & UF2_FLAG_FAMILY:
+      raise Refused('generated UF2 has the wrong family')
+    payload.update({bl['addr'] + i: x for i, x in enumerate(bl['data'])})
+  check_ranges(payload, [board['app']], FLASH_LIMITS[board['device']], 'fixture UF2')
+  return fix, app_bin, app_uf2, len(blocks)
+
+
 # ------------------------------------------------------------------ processes
 
 CHILDREN = []
@@ -2499,21 +2513,13 @@ class Battery:
   def run(self, files, version):
     f = self.f
     nonce = os.urandom(16)
-    self.fix = fixture(f, nonce)
-    app_bin, app_uf2 = make_uf2(self.fix['image'], f['appStart'], f['family'], self.dir)
-    blocks = parse_uf2(app_uf2.read_bytes())
-    payload = {}
-    for bl in blocks:
-      if bl['family'] != f['family'] or not bl['flags'] & UF2_FLAG_FAMILY:
-        raise Refused('generated UF2 has the wrong family')
-      payload.update({bl['addr'] + i: x for i, x in enumerate(bl['data'])})
-    check_ranges(payload, [self.b['app']], FLASH_LIMITS[self.b['device']], 'fixture UF2')
+    self.fix, app_bin, app_uf2, blocks = fixture_uf2(self.b, f, nonce, self.dir)
     self.step('install', lambda: self.install(files))
     # cleared once the bootloader has run board_init (the register's clock), so a magic a failed reenter left
     # cannot send the copied app back to DFU
     self.step('dfu', lambda: dict(self.dfu_after_install(version), dblTapReg=self.clear_dbl_tap()))
 
-    self.step('copy', lambda: self.copy(app_uf2, len(blocks), nonce))
+    self.step('copy', lambda: self.copy(app_uf2, blocks, nonce))
 
     def app_ran():
       # the bootloader writes DBL_TAP_MAGIC as it boots: a probe connect that resets inside that window

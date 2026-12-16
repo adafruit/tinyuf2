@@ -456,6 +456,7 @@ class Hosted(unittest.TestCase):
                                                'do not hold the same bytes'),
       'a blinky outside the app': (dict(files={'_bin/apps/blinky.uf2': ht.pack_uf2([(tbf.BOOT, b'b' * 256)], family)}),
                                    'block 0 is not'),
+      'an app region the fixture does not fit': (dict(flash_size=0x14000), 'fixture UF2: address .* is outside'),
     }
     for what, (over, err) in cases.items():
       with self.subTest(what):
