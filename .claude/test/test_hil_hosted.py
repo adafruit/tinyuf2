@@ -449,11 +449,16 @@ class Hosted(unittest.TestCase):
     with self.assertRaisesRegex(ht.Refused, f'head {"0" * 40} differs from the checkout'):
       ht.record_row(record, ht.load_board(self.roster, board))   # never as this repository's own
     family = tbf.FACT_WORDS['family']
+    image = (self.hosted / board / 'build/_bin/tinyuf2.bin').read_bytes()
+    holed = ''.join(tbf.ihex(image[i:i + 1], tbf.BOOT + i).replace(':00000001FF\n', '')
+                    for i in (*range(0, len(image) - 1, 2), len(image) - 1)) + ':00000001FF\n'
     cases = {
       'a double-tap delay over the limit': (dict(dbl_tap_delay=tbf.bf.MAX_DBL_TAP_DELAY_MS + 1), 'TINYUF2_DBL_TAP_DELAY'),
       'a corrupt BIN': (dict(files={'_bin/tinyuf2.bin': b'other'}), 'tinyuf2.bin'),
       'an installed HEX that is not the BIN': (dict(files={'tinyuf2.hex': tbf.ihex(b'other', tbf.BOOT).encode()}),
                                                'do not hold the same bytes'),
+      'an installed HEX with a hole in every second byte': (
+        dict(files={'tinyuf2.hex': holed.encode()}), 'separate runs'),
       'a blinky outside the app': (dict(files={'_bin/apps/blinky.uf2': ht.pack_uf2([(tbf.BOOT, b'b' * 256)], family)}),
                                    'block 0 is not'),
       'an app region the fixture does not fit': (dict(flash_size=0x14000), 'fixture UF2: address .* is outside'),

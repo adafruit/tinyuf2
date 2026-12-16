@@ -2352,6 +2352,13 @@ class Images(Tmp):
     runs = ht.verify_images(ht.parse_hex(p), self.tmp)
     self.assertEqual([(a, f.read_bytes()) for a, f in runs], [(0, b'\x01\x02'), (4, b'\x05')])
 
+  def test_a_hex_of_more_runs_than_any_build_has_is_refused_before_a_file_is_written(self):
+    most = {2 * i: 0 for i in range(ht.MAX_HEX_RUNS)}
+    with self.assertRaisesRegex(ht.Refused, f'{ht.MAX_HEX_RUNS + 1} separate runs'):
+      ht.verify_images({**most, 2 * ht.MAX_HEX_RUNS: 0}, self.tmp)
+    self.assertEqual(list(self.tmp.iterdir()), [])
+    self.assertEqual(len(ht.verify_images(most, self.tmp)), ht.MAX_HEX_RUNS)
+
   def test_embedded_version(self):
     b = self.tmp / 'a.bin'
     b.write_bytes(b'\0junk TinyUF2 Bootloader 0.35.0-1-gabc - tinyusb (x)\r\nModel')

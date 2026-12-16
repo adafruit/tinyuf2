@@ -121,6 +121,7 @@ STLINK_DONE = {'-halt': 'Core halted', '-run': 'Core run', '-rst': 'Software res
                '-u': 'Data read successfully', '#Delay': 'The system go to sleep for'}
 CMAKE_RECORD_FILES = ('_bin/tinyuf2.bin', '_bin/apps/blinky.uf2')   # besides the flash's inputs
 UPDATE_UF2 = '_bin/apps/update-tinyuf2.uf2'
+MAX_HEX_RUNS = 16   # contiguous runs of a bootloader HEX, each a file and a readback; a real build has up to 2
 FACTS_INPUTS = (*cb.FACTS_FILES, CMAKE_RECORD_FILES[0], '_bin/tinyuf2.hex')   # board_facts.read's
 FLASH_SCRIPT = 'tinyuf2.jlink'   # the J-Link flash target's own command file: the provider writes its own
 # ports whose update-tinyuf2.uf2 is the bootloader BIN itself, written in place (ports/mimxrt10xx/CMakeLists.txt); the
@@ -429,6 +430,8 @@ def verify_images(data, workdir):
       runs[-1][1].append(data[a])
     else:
       runs.append((a, bytearray([data[a]])))
+  if len(runs) > MAX_HEX_RUNS:
+    raise Refused(f'the HEX has {len(runs)} separate runs, over the {MAX_HEX_RUNS} taken')
   for a, run in runs:
     (Path(workdir) / f'hex-{a:x}.bin').write_bytes(run)
   return [(a, Path(workdir) / f'hex-{a:x}.bin') for a, _ in runs]
