@@ -3829,11 +3829,16 @@ class RunBoard(BoardRun):
     root = self.args.ci_state_root = self.ci_state()
     (root / 'run-3').mkdir()
     (root / 'run-3' / f'{BOARD}.started').touch()
-    parent = threading.Timer(0.5, (root / 'run-3' / f'{BOARD}.done').touch)
-    self.addCleanup(parent.join)
-    parent.start()
-    row, code, cleaned = self.run_board(lambda bat, f, v: setattr(bat, 'touched', True))
+    real, scans = ht.hil_ci.unfinished, []
+
+    def parent_writes_after_the_scan(*a):
+      scans.append(real(*a))
+      (root / 'run-3' / f'{BOARD}.done').touch()
+      return scans[-1]
+    with mock.patch.object(ht.hil_ci, 'unfinished', parent_writes_after_the_scan):
+      row, code, cleaned = self.run_board(lambda bat, f, v: setattr(bat, 'touched', True))
     self.assertEqual((code, row['pass'], cleaned, 'unfinishedAttempts' in row), (0, True, [True], False))
+    self.assertEqual(scans, [['run-3'], []])
 
   def test_a_ci_batterys_done_marker_is_visible_before_its_lock_is_free(self):
     root = self.tmp / 'hil-state'
