@@ -1,15 +1,16 @@
 # Metro CH32V407 / CH32V467
 
-This port supports the Rev A Metro boards with CH32V407RET6 or CH32V467RET6,
-512 KB code flash, 200 KB SRAM, a 25 MHz crystal, USBHS1 on PA11/PA12 and
-the D13 LED on PB12. The Metro NeoPixel on PC14 shows red before USB
+The Metro CH32V407RET6 and CH32V467RET6 have 512 KB code flash, 200 KB SRAM,
+a 25 MHz crystal and USBHS1 on PA11/PA12. The D13 LED uses PA15 on the
+Metro CH32V407 and PB12 on the Metro CH32V467.
+The Metro NeoPixel on PC14 shows red before USB
 enumeration, green when mounted, orange during writes, and purple during the
 double-reset window. It is turned off before starting an application. External
 PSRAM is not used by the bootloader.
 
 | Board | Build name | USB VID:PID | Drive |
 | --- | --- | --- | --- |
-| Metro CH32V407 | `metro_ch32v407` | `239A:017D` | `METRO407` |
+| Metro CH32V407 Rev C | `metro_ch32v407` | `239A:017D` | `METRO407` |
 | Metro CH32V467 | `metro_ch32v467` | `239A:017F` | `METRO467` |
 | WCH CH32V4x7 EVT (CH32V407VET6-EVT-R0) | `ch32v407_r0` | `239A:0183` | `V407EVT` |
 
