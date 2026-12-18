@@ -14,6 +14,6 @@
 #define USB_MANUFACTURER    "Adafruit"
 #define USB_PRODUCT         "Metro CH32V407 TinyUF2"
 #define UF2_PRODUCT_NAME    USB_MANUFACTURER " " USB_PRODUCT
-#define UF2_BOARD_ID        "Metro-CH32V407-RevC"
+#define UF2_BOARD_ID        "CH32V407-Metro-RevC"
 #define UF2_VOLUME_LABEL    "METRO407"
 #define UF2_INDEX_URL       "https://www.adafruit.com"
