@@ -174,6 +174,8 @@ class Gate(unittest.TestCase):
     jobs = build_jobs()
     gate = jobs['ci-ok']
     self.assertEqual(set(jobs) - self.UNGATED, set(self.GATED))
+    for name in self.UNGATED - {'ci-ok'}:
+      self.assertIn('    if: false\n', jobs[name], f'{name} runs, so ci-ok must need it')
     self.assertEqual(set(re.search(r'    needs: \[(.*)\]\n', gate)[1].split(', ')), set(self.GATED))
     self.assertIn('    if: always()\n', gate)
     # what green() stands in for
