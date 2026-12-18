@@ -4,10 +4,15 @@ import contextlib
 import importlib.util
 import io
 import json
+import os
+import re
+import shutil
+import subprocess
+import textwrap
 import unittest
 from unittest import mock
 
-from test_build import ROOT, ScratchRepo, cb, run_main
+from test_build import ROOT, ScratchRepo, build_jobs, cb, run_main
 
 spec = importlib.util.spec_from_file_location('ci_set_matrix', ROOT / '.github' / 'workflows' / 'ci_set_matrix.py')
 csm = importlib.util.module_from_spec(spec)
@@ -136,6 +141,47 @@ class PushPaths(ScratchRepo):
     self.git('reset', '-q', '--hard', a)
     self.commit('changelog.md')
     self.assertIn('src/main.c', csm.push_paths(b, self.repo))   # a force push over B undoes its src/main.c
+
+
+class Gate(unittest.TestCase):
+  """build.yml's ci-ok, the check the branch ruleset requires."""
+  GATED = ('pre-commit', 'set-matrix', 'arm', 'espressif', 'ch32v4x7', 'ghostfat')
+  UNGATED = {'ci-ok', 'riscv'}   # itself and the disabled build
+
+  def green(self, results):
+    results = {**dict.fromkeys(self.GATED, 'success'), **results}
+    env = dict(os.environ, SELECTORS=f"{results['pre-commit']} {results['set-matrix']}",
+               RESULTS=json.dumps(list(results.values())))
+    script = textwrap.dedent(build_jobs()['ci-ok'].split('run: |\n', 1)[1])
+    return subprocess.run(['bash', '-e', '-c', script], env=env, capture_output=True).returncode == 0
+
+  @unittest.skipUnless(shutil.which('jq'), 'the gate step needs jq')
+  def test_red_unless_the_selectors_succeed_and_no_job_fails(self):
+    skipped = dict.fromkeys(self.GATED[2:], 'skipped')
+    for name, results, green in (
+        ('every build ran', {}, True),
+        ('a selection of one port', {**skipped, 'arm': 'success'}, True),
+        ('a selection of no board', skipped, True),
+        ('a failed build', {'espressif': 'failure'}, False),
+        ('a cancelled build', {'arm': 'cancelled'}, False),
+        ('a failed pre-commit', {**skipped, 'pre-commit': 'failure', 'set-matrix': 'skipped'}, False),
+        ('a failed set-matrix', {**skipped, 'set-matrix': 'failure'}, False)):
+      with self.subTest(name):
+        self.assertEqual(self.green(results), green)
+
+  def test_needs_every_job_it_does_not_name_as_left_out(self):
+    # a job in neither list could fail without turning the required check red
+    jobs = build_jobs()
+    gate = jobs['ci-ok']
+    self.assertEqual(set(jobs) - self.UNGATED, set(self.GATED))
+    for name in self.UNGATED - {'ci-ok'}:
+      self.assertIn('    if: false\n', jobs[name], f'{name} runs, so ci-ok must need it')
+    self.assertEqual(set(re.search(r'    needs: \[(.*)\]\n', gate)[1].split(', ')), set(self.GATED))
+    self.assertIn('    if: always()\n', gate)
+    # what green() stands in for
+    self.assertIn('SELECTORS: ${{ needs.pre-commit.result }} ${{ needs.set-matrix.result }}\n', gate)
+    self.assertIn('RESULTS: ${{ toJSON(needs.*.result) }}\n', gate)
+
 
 if __name__ == '__main__':
   unittest.main()

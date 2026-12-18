@@ -94,12 +94,17 @@ LOAD_CB = ('import importlib.util, sys; from pathlib import Path; '
            'cb = importlib.util.module_from_spec(spec); spec.loader.exec_module(cb); ')
 
 
-def ci_jobs():
-  """{port: backend} of build.yml's enabled jobs, and the ports of its disabled ones."""
+def build_jobs():
+  """{name: text} of build.yml's jobs."""
   text = (ROOT / '.github' / 'workflows' / 'build.yml').read_text()
   jobs = re.split(r'^  (?=[\w-]+:\s*$)', text.split('\njobs:\n', 1)[1], flags=re.M)
+  return {job.split(':', 1)[0]: job for job in jobs if re.match(r'[\w-]+:', job)}
+
+
+def ci_jobs():
+  """{port: backend} of build.yml's enabled jobs, and the ports of its disabled ones."""
   enabled, disabled = {}, set()
-  for job in jobs:
+  for job in build_jobs().values():
     code = '\n'.join(l for l in job.splitlines() if not l.lstrip().startswith('#'))
     toolchain = re.search(r"toolchain:\s*'([^']+)'", code)
     if not toolchain or 'build_util.yml' not in code:
