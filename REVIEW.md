@@ -19,8 +19,8 @@ pr-review reads this file from the PR's base branch, never the PR's own copy.
 - A wrong application start address.
 - A linker script, or a board's flash or RAM size, that does not match the target MCU.
 - A jump to the application without validating it first.
-- An application handoff that leaves clock, interrupt or peripheral state incompatible with the port's
-  application-entry contract.
+- An application handoff that leaves clock, interrupt or peripheral state the bootloader enabled and the port's
+  teardown does not restore.
 - Port-specific hardware access introduced into shared bootloader logic instead of the `board_api.h` interface; the
   established logging-backend exceptions stay.
 - A board whose pins, USB IDs or name disagree with the board's other files.
@@ -31,15 +31,14 @@ pr-review reads this file from the PR's base branch, never the PR's own copy.
 
 Every finding names `file:line` and a concrete trigger, the inputs or state that reach it, with its consequence.
 A hardware claim cites the document and section read through `read-doc`; a lookup that could not run is pending.
-A finding with no reproducible path, or a hardware claim no document confirms, is reported as a question, not a
-defect.
+A finding with no reproducible path, or a hardware claim no document confirms, is not a defect.
 
 ## Leave to CI
 
-Do not repeat what CI and pre-commit already report (build, test, HIL, formatting, spelling and static-analysis
-failures); a cause you verified independently is still a finding. Report what they cannot see: flash or boot logic
-that builds clean but bricks a board, register use against the documents, and boards no roster board runs. Code size
-is measured through the build contract's Code size section, never estimated from a diff.
+Do not repeat what CI and pre-commit already report (build, test, HIL, whitespace, end-of-file, spelling and
+static-analysis failures); a cause you verified independently is still a finding. Report what they cannot see: flash
+or boot logic that builds clean but bricks a board, register use against the documents, and boards no roster board
+runs. Code size is never estimated from a diff.
 
 ## Limits
 
