@@ -32,7 +32,8 @@ pr-review reads this file from the PR's base branch, never the PR's own copy.
 Every finding names `file:line` and a concrete trigger, the inputs or state that reach it, with its consequence.
 A hardware claim cites the document and section read through `read-doc`; a lookup that could not run is pending, and an
 unavailable or missing document keeps the finding at low confidence, naming the document. A finding with no reproducible
-path, or a hardware claim the documents read refute or leave undocumented, is not a defect.
+path is not a defect, nor is a hardware claim the documents read refute, or one left undocumented after every relevant
+document was read.
 
 ## Leave to CI
 
