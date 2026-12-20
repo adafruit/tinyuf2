@@ -19,8 +19,8 @@ pr-review reads this file from the PR's base branch, never the PR's own copy.
 - A wrong application start address.
 - A linker script, or a board's flash or RAM size, that does not match the target MCU.
 - A jump to the application without validating it first.
-- An application handoff that leaves clock, interrupt or peripheral state the bootloader enabled and the port's
-  teardown does not restore.
+- An application handoff that leaves an interrupt, clock or peripheral the bootloader enabled, and the port's
+  teardown does not restore, in a state that breaks the application.
 - Port-specific hardware access introduced into shared bootloader logic instead of the `board_api.h` interface; the
   established logging-backend exceptions stay.
 - A board whose pins, USB IDs or name disagree with the board's other files.
@@ -31,7 +31,7 @@ pr-review reads this file from the PR's base branch, never the PR's own copy.
 
 Every finding names `file:line` and a concrete trigger, the inputs or state that reach it, with its consequence.
 A hardware claim cites the document and section read through `read-doc`; a lookup that could not run is pending.
-A finding with no reproducible path, or a hardware claim no document confirms, is not a defect.
+A finding with no reproducible path, or a hardware claim a lookup that ran does not confirm, is not a defect.
 
 ## Leave to CI
 
