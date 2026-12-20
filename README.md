@@ -140,3 +140,5 @@ By default log message is printed via on-board UART which is slow and take lots 
 cmake -B build -G Ninja -DBOARD=feather_stm32f405_express -DCMAKE_BUILD_TYPE=MinSizeRel -DLOG=2 -DLOGGER=RTT ports/stm32f4
 cmake --build build
 ```
+
+<!-- ci-ok selection proof, never merged -->
