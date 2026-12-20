@@ -158,3 +158,4 @@ void board_self_update(const uint8_t * bootloader_bin, uint32_t bootloader_len)
   (void) bootloader_len;
 }
 #endif
+// ci-ok selection proof, never merged
