@@ -134,3 +134,19 @@ jobs:
     uses: ./.github/workflows/build_ghostfat.yml
     with:
         boards: ${{ toJSON(fromJSON(needs.set-matrix.outputs.json)['test_ghostfat'].board) }}
+
+  # The one check the branch ruleset requires: red unless pre-commit and set-matrix succeeded and no job in needs
+  # failed or was cancelled. With those two green a skipped build is set-matrix's choice; a new job joins needs.
+  ci-ok:
+    if: always()
+    needs: [pre-commit, set-matrix, arm, espressif, ch32v4x7, ghostfat]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Required check
+        env:
+          SELECTORS: ${{ needs.pre-commit.result }} ${{ needs.set-matrix.result }}
+          RESULTS: ${{ toJSON(needs.*.result) }}
+        run: |
+          echo "selectors: $SELECTORS"
+          [ "$SELECTORS" = 'success success' ]
+          jq -e '., all(. == "success" or . == "skipped")' <<<"$RESULTS"
