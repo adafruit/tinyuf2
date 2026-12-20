@@ -33,7 +33,7 @@ Every finding names `file:line` and a concrete trigger, the inputs or state that
 A hardware claim cites the document and section read through `read-doc`; a lookup that could not run is pending, and an
 unavailable or missing document keeps the finding at low confidence, naming the document. A finding with no reproducible
 path is not a defect, nor is a hardware claim the documents read refute, or one left undocumented after every relevant
-document was read.
+document was read unless a reproduction on hardware, a reviewer's own included, shows it.
 
 ## Leave to CI
 
