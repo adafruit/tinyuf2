@@ -17,6 +17,7 @@
 - Agents, skills and workflows beyond this repo's `.claude/` come from [agentrc](https://github.com/hathach/agentrc); install it before agent work on TinyUF2. The scripts here load agentrc's shared scripts through `.claude/skills/hil-contract/scripts/agentrc.py`.
 - Hardware diagnosis and repair use agentrc's `hw-debugger`; independent hardware claims and committed-fix validation use `hw-validator`; routine HIL runs use `hil-operator` — all orchestrated by `chief`.
 - Bootloader audit: the `code-audit` workflow with `dirs` (e.g. `src`, `ports/<port>`) and `dimensions`: `UF2 and MSC input: block validation, bounds and arithmetic, completion and error paths`; `flash and app boundaries: erase/write range and alignment, write protection, update integrity and recovery`; `boot decisions and app handoff: app validity, double-tap and reset reasons, jump, vector table, peripheral teardown`; `ISR and shared state, and register use vs reference manual and errata: cross-check the reference manual AND errata sheets via the read-doc skill; a lookup that cannot run is pending and its conclusion unverified (never a web/filesystem substitute); a missing erratum workaround is a finding`; `build and configuration: the backend CI uses per port, board and config selection, code only some configurations compile`; `style: repo conventions and line endings`.
+- `pr-review` policy for this repo: `REVIEW.md`, read from the PR's base branch.
 
 ## Build and Validate
 
