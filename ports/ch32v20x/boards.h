@@ -39,9 +39,11 @@
 // symbol from linker
 extern uint32_t __flash_size[];
 extern uint32_t __flash_boot_size[];
+extern uint32_t __flash_app_size[];
 
 #define BOARD_FLASH_SIZE        ((uint32_t) __flash_size)
 #define BOARD_FLASH_APP_START   ((uint32_t) __flash_boot_size)
+#define BOARD_FLASH_ADDR_ZERO   BOARD_FLASH_APP_START
 
 #ifdef __cplusplus
  }

@@ -1,0 +1,340 @@
+name: HIL
+# a pull request's run names its PR: gh_pr_comment.py's fresh and post (--run-name) tell apart PRs that share a head
+run-name: "${{ github.event.pull_request && format('HIL PR #{0}', github.event.pull_request.number) || 'HIL' }}"
+
+# The battery on the ci.lan rig (.claude/skills/hil-contract/SKILL.md, roster test/hil/ci.json) for the commissioned
+# boards a pull request's change reaches, each built by its own hosted runner leg (cmake with CI's compiler for its
+# port, or an Espressif board in CI's ESP-IDF image) and admitted on the rig against its record and roster
+# (hil_hosted.py): the rig has no toolchain and builds nothing. A fork's pull request is only built here:
+# hil_comment.yml tests its firmware with the default branch's harness and posts its report. A dispatch runs named
+# boards, with fail_at and hosted_fault for the contract's acceptance only, and also builds a named board pending
+# commissioning, whose artifact commissioning admits by hand.
+on:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      board:
+        description: roster board(s), space separated
+        required: true
+      fail_at:
+        description: 'acceptance only: fail this battery step or the cleanup (the contract, Execution)'
+        required: false
+        default: ''
+      hosted_fault:
+        description: 'acceptance only: fail build:<board>@<attempt>, space separated'
+        required: false
+        default: ''
+
+# never cancelled: a battery killed mid-run leaves the board for recovery, so a newer push waits its turn
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  select:
+    runs-on: ubuntu-latest
+    outputs:
+      boards: ${{ steps.select.outputs.boards }}
+      matrix: ${{ steps.select.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      # HEAD is the merge commit, HEAD^1 the base it merges into; what no ci.json board can run, and a selected board
+      # pending commissioning, is reported here, so a skipped rig job never hides it. A dispatch names boards, each
+      # checked against the roster.
+      - name: Select the boards the change reaches
+        id: select
+        env:
+          BOARD_INPUT: ${{ github.event.inputs.board }}
+          HOSTED_FAULT: ${{ github.event.inputs.hosted_fault }}
+        shell: bash   # -o pipefail: a failed selection must not become an empty, skipped rig job through tee
+        run: |
+          python3 - <<'EOF' | tee -a "$GITHUB_STEP_SUMMARY"
+          import json, os, subprocess, sys
+          roster = {b['name'] for b in json.load(open('test/hil/ci.json'))['boards']}
+          if os.environ.get('GITHUB_EVENT_NAME') == 'workflow_dispatch':
+              boards = sorted(set(os.environ['BOARD_INPUT'].split()))
+              if not boards or set(boards) - roster:
+                  sys.exit(f'not in test/hil/ci.json: {sorted(set(boards) - roster) or "no board"}')
+              full, uncovered = False, []
+          else:
+              sel = subprocess.run([sys.executable, '.claude/skills/build/scripts/check_build.py', '--select-only',
+                                    '--base', 'HEAD^1', '--hil-config', 'test/hil/ci.json'], capture_output=True, text=True)
+              if sel.returncode:
+                  sys.exit(f'selection failed (exit {sel.returncode}): {sel.stdout or sel.stderr}')
+              hil = json.loads(sel.stdout)['hil']
+              boards, full, uncovered = hil['boards'], hil['full'], hil['uncovered']
+          sys.path.insert(0, '.claude/skills/hil-contract/scripts')
+          import hil_ci
+          rig, hosted, pending = hil_ci.split('test/hil/ci.json', boards,
+                                              os.environ.get('GITHUB_EVENT_NAME') == 'workflow_dispatch')
+          uncovered += [{'target': b, 'reason': 'pending commissioning (no tinyuf2.reentry): not run'} for b in pending]
+          import re
+          fault = os.environ.get('HOSTED_FAULT', '')
+          if re.search(r'[^\S ]', fault):   # the jobs match a token only between spaces
+              sys.exit(f'hosted_fault {fault!r}: separate its tokens with spaces only')
+          bad = [t for t in fault.split(' ') if t and (not (m := re.fullmatch(r'build:(\S+)@[1-9][0-9]*', t)) or
+                 m[1] not in hosted)]
+          if bad:
+              sys.exit(f'hosted_fault {bad}: not build:<a built board>@<attempt>')
+          print('boards:', ' '.join(rig) or 'none')
+          print('hosted builds:', ' '.join(hosted) or 'none')
+          for u in uncovered:
+              print(f'- `{u["target"]}`: {u["reason"]}')
+          with open('hil-selection.json', 'w') as f:
+              json.dump({'boards': rig, 'full': full, 'uncovered': uncovered}, f)
+          matrix = [{'board': b, 'backend': hil_ci.backend(b)} for b in hosted]
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
+              f.write(f'boards={" ".join(rig)}\nmatrix={json.dumps(matrix)}\n')
+          EOF
+
+      # for the pr-comment job; overwrite: a re-run of every job selects again under the same name
+      - name: Upload the selection
+        uses: actions/upload-artifact@v4
+        with:
+          name: hil-selection
+          path: hil-selection.json
+          overwrite: true
+
+  # one leg per board builds and packs its record as hil-build-<board>
+  hil-build:
+    needs: select
+    if: needs.select.outputs.matrix != '[]'
+    name: hil-build (${{ matrix.board }})
+    runs-on: ubuntu-latest
+    # over the sum of its steps': a step past its own limit is a failed leg, but a job past this one makes the run
+    # `cancelled`, as a maintainer's cancel does, and hil_comment.yml never tests such a run of a fork's
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.select.outputs.matrix) }}
+    env:
+      BOARD: ${{ matrix.board }}
+      FAULT: ${{ github.event.inputs.hosted_fault }}
+    steps:
+      - uses: actions/checkout@v4
+        timeout-minutes: 5
+
+      # agentrc at its pin: the HIL record binds its identity
+      - name: Fetch the build inputs
+        timeout-minutes: 5
+        run: |
+          git submodule update --init --depth 1 lib/tinyusb lib/uf2
+          python3 .claude/skills/hil-contract/scripts/agentrc.py fetch
+          python3 tools/get_deps.py -b "$BOARD"
+
+      - name: The cmake board's toolchain
+        id: toolchain
+        if: matrix.backend == 'cmake'
+        run: |
+          name=$(python3 .claude/skills/hil-contract/scripts/hil_hosted.py toolchain --board "$BOARD")
+          [[ $name == arm-gcc || $name == riscv-gcc ]] || { echo "::error::no hosted toolchain: $name"; exit 1; }
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+
+      # hil_hosted.py admits a cmake record only from the release this installs (setup_toolchain's)
+      - name: Set up the cmake toolchain
+        timeout-minutes: 10
+        if: matrix.backend == 'cmake'
+        uses: ./.github/actions/setup_toolchain
+        with:
+          toolchain: ${{ steps.toolchain.outputs.name }}
+
+      - name: CI's ESP-IDF image version
+        id: idf
+        if: matrix.backend == 'idf'
+        run: |
+          image=$(python3 .claude/skills/hil-contract/scripts/hil_hosted.py image)
+          [[ $image == espressif/idf:?* ]] || { echo "::error::not an espressif/idf image: $image"; exit 1; }
+          echo "version=${image#espressif/idf:}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up ESP-IDF
+        timeout-minutes: 10
+        if: matrix.backend == 'idf'
+        uses: ./.github/actions/setup_toolchain
+        with:
+          toolchain: esp-idf
+          toolchain_version: ${{ steps.idf.outputs.version }}
+
+      - name: Build and pack the record
+        timeout-minutes: 20
+        run: |
+          case " $FAULT " in *" build:$BOARD@$GITHUB_RUN_ATTEMPT "*) echo "::error::hosted_fault build"; exit 1;; esac
+          python3 .claude/skills/hil-contract/scripts/hil_hosted.py build --board "$BOARD" --roster test/hil/ci.json \
+            --out "$RUNNER_TEMP/hil-build"
+
+      # overwrite: a re-run of this leg replaces its earlier attempt's artifact
+      - uses: actions/upload-artifact@v4
+        timeout-minutes: 5
+        with:
+          name: hil-build-${{ matrix.board }}
+          path: ${{ runner.temp }}/hil-build
+          if-no-files-found: error
+          overwrite: true
+
+  # a board without a build artifact, or whose artifact admission refuses, is not-run with its reason
+  hil-run:
+    needs: [select, hil-build]
+    if: >-
+      ${{ !cancelled() && needs.select.result == 'success' && needs.select.outputs.boards != '' &&
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+    runs-on: [ self-hosted, Linux, X64, tinyuf2 ]
+    # one board is a ~2 min battery; a locked board waits up to hil_ci.py's --lock-wait
+    timeout-minutes: 45
+    # the attempt that uploaded the artifact: a re-run of failed jobs that does not re-run this job keeps its outputs
+    outputs:
+      attempt: ${{ github.run_attempt }}
+    env:
+      BOARDS: ${{ needs.select.outputs.boards }}
+      FAIL_AT: ${{ github.event.inputs.fail_at }}
+    steps:
+      # kept across runs and attempts, outside the workspace: records, every battery's run directory with its report,
+      # log and output, and the markers that make a run which ended without a report a blocker for the next (hil_ci.py)
+      - name: Set the run directory
+        run: echo "HIL_OUT=$(dirname "$GITHUB_WORKSPACE")/hil-state/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_ENV"
+
+      # a file the ssh user (in this runner's group) leaves under its own group, such as a __pycache__, cannot be removed
+      # here: move the tree aside so the job still checks out clean, and name what stays for the rig's owner
+      - name: Clean workspace
+        run: |
+          ws="${{ github.workspace }}"
+          if [ -e "$ws" ]; then mv "$ws" "$ws.stale-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"; fi
+          rm -rf "$ws".stale-* 2>/dev/null ||
+            echo "::warning::$(find "$ws".stale-* ! -user "$(id -un)" -print -quit) is another user's; remove $ws.stale-* on the rig"
+          mkdir -p "$ws"
+
+      # the rig keeps state between jobs: no token stays in its checkout
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # what admission compares each record's identity with, agentrc's at its pin included
+      - name: Fetch the build inputs
+        run: |
+          git submodule update --init --depth 1 lib/tinyusb lib/uf2
+          python3 .claude/skills/hil-contract/scripts/agentrc.py fetch
+          python3 tools/get_deps.py $(printf -- '-b %s ' $BOARDS)
+
+      # every leg's <board>/ into one dir; a leg that failed in this attempt may have left an earlier attempt's build
+      # of the same merge commit, which admission checks like any other
+      - name: Fetch the hosted builds
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          pattern: hil-build-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/hil-build
+
+      - name: Battery on the rig
+        run: |
+          python3 .claude/skills/hil-contract/scripts/hil_ci.py --board $BOARDS ${FAIL_AT:+--fail-at "$FAIL_AT"} \
+            --roster test/hil/ci.json --out "$HIL_OUT" --hosted "$RUNNER_TEMP/hil-build"
+
+      # hil_ci.py's decision, written last (upload-views): `upload` only when no report view is unsafe; any other
+      # content, no file (hil_ci.py did not finish) or a failed step uploads no hil_report.md at all
+      - name: Read the report views' upload decision
+        id: views
+        if: always()
+        run: |
+          if [ "$(cat "$HIL_OUT/upload-views" 2>/dev/null)" = upload ]; then
+            echo "exclude=" >> "$GITHUB_OUTPUT"
+          else
+            echo "exclude=!$HIL_OUT/**/hil_report.md" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Upload the records, reports and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hil-run-${{ github.run_attempt }}
+          path: |
+            ${{ env.HIL_OUT }}
+            ${{ steps.views.outputs.exclude }}
+            ${{ steps.views.outcome != 'success' && format('!{0}/**/hil_report.md', env.HIL_OUT) || '' }}
+          if-no-files-found: ignore
+
+  # the sticky report comment, posted only by the newest attempt of the newest run for the PR's current head, so an
+  # older run finishing late never replaces a newer report
+  pr-comment:
+    needs: [select, hil-run]
+    if: always() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read   # the checkout; a job's permissions replace the workflow's
+      pull-requests: write
+    env:
+      PR: ${{ github.event.pull_request.number }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      # the attempt the rig job last ran in, whose artifact this is; this attempt when the rig job was skipped
+      RIG_ATTEMPT: ${{ needs.hil-run.outputs.attempt || github.run_attempt }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # hil_comment.py loads agentrc's gh_pr_comment.py at its pin, and the fresh and post steps run it
+      - name: Fetch agentrc
+        run: |
+          dir=$(python3 .claude/skills/hil-contract/scripts/agentrc.py fetch)
+          echo "G=$dir/skills/hil/scripts/gh_pr_comment.py" >> "$GITHUB_ENV"
+
+      - name: Download the selection
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: hil-selection
+          path: hil-selection
+
+      - name: Check this run is the newest for the PR head
+        id: fresh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if why=$(python3 "$G" fresh --repo "$GITHUB_REPOSITORY" --pr "$PR" --run-id "$GITHUB_RUN_ID" \
+                     --attempt "$GITHUB_RUN_ATTEMPT" --head-sha "$HEAD_SHA" --workflow hil.yml \
+                     --run-name "HIL PR #$PR"); then
+            echo "post=true" >> "$GITHUB_OUTPUT"
+          else
+            code=$?
+            [ "$code" = 1 ] || exit "$code"
+            echo "::notice title=HIL report not posted::$why"
+          fi
+
+      # the rig uploads its HIL_OUT, summary.json at the artifact's root
+      - name: Download the records, reports and logs
+        if: steps.fresh.outputs.post == 'true'
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: hil-run-${{ env.RIG_ATTEMPT }}
+          path: hil-out
+
+      - name: Render the report
+        if: steps.fresh.outputs.post == 'true'
+        run: |
+          python3 .claude/skills/hil-contract/scripts/hil_comment.py render --summary hil-out/summary.json \
+            --selection hil-selection/hil-selection.json --views hil-out/upload-views --roster ci.json \
+            --head "$HEAD_SHA" --tested "$GITHUB_SHA" \
+            --run-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$RIG_ATTEMPT" \
+            --run-id "$GITHUB_RUN_ID" --attempt "$RIG_ATTEMPT" --out comment.md
+
+      # created or updated under marocchino/sticky-pull-request-comment's hil-report marker, so the comment it posted
+      # is kept; fresh is rechecked right before the write, not atomically, so it relies on the concurrency group
+      - name: Post the report
+        if: steps.fresh.outputs.post == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if why=$(python3 "$G" post --repo "$GITHUB_REPOSITORY" --pr "$PR" --header hil-report --body-file comment.md \
+                     --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" --head-sha "$HEAD_SHA" \
+                     --workflow hil.yml --run-name "HIL PR #$PR" 2>&1); then
+            echo "$why"
+          else
+            code=$?
+            [ "$code" = 1 ] || { echo "::error title=HIL report not posted::$why"; exit "$code"; }
+            echo "::notice title=HIL report not posted::$why"
+          fi

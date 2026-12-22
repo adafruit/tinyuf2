@@ -1,0 +1,51 @@
+{
+  "boards": [
+    {
+      "name": "imxrt1064_evk",
+      "uid": "BAE96FB95AFA6DBB8F00005002001200",
+      "probe": "000725299165",
+      "tinyuf2": {"reentry": "retained-register"}
+    },
+    {
+      "name": "lpcxpresso55s69",
+      "uid": "E059C3E208F9B955B3BA4C5CC7F3D13D",
+      "probe": "000727648789",
+      "tinyuf2": {"reentry": "retained-register"}
+    },
+    {
+      "name": "stm32f407disco",
+      "uid": "30001A000647313332353735",
+      "probe": "000773661813",
+      "tinyuf2": {"reentry": "retained-register"}
+    },
+    {
+      "name": "espressif_esp32s31_func_core",
+      "uid": "30EDA0F40A94",
+      "probe": "30:ED:A0:F4:0A:94",
+      "tinyuf2": {"device": "esp32s31"}
+    },
+    {
+      "name": "stm32h743nucleo",
+      "uid": "110018000951383432343236",
+      "probe": "004C00343137510F39383538",
+      "tinyuf2": {"device": "stm32h743zi", "reentry": "retained-register"}
+    },
+    {
+      "name": "max32666fthr",
+      "uid": "0C81464124010B20FF0A08CC2C000000",
+      "probe": "000063728732"
+    },
+    {
+      "name": "metro_m4_express",
+      "uid": "48AD95993243375320202031340A10FF",
+      "probe": "000063728691",
+      "tinyuf2": {"reentry": "retained-register"}
+    },
+    {
+      "name": "ch32v407_r0",
+      "uid": "763A5E1AA7107B6539E339E3",
+      "probe": "E9B38F066FBB",
+      "tinyuf2": {"device": "ch32v4x7", "reentry": "retained-register"}
+    }
+  ]
+}
