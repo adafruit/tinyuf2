@@ -26,12 +26,24 @@
 //------------- Flash -------------//
 uint32_t board_flash_size(void) { return CFG_UF2_FLASH_SIZE; }
 
-// not supported
+uint32_t test_flash_write_count;
+uint32_t test_flash_write_addr;
+uint32_t test_flash_write_len;
+uint8_t  test_flash_write_data[sizeof(((UF2_Block *) 0)->data)];
+uint32_t test_flash_flush_count;
+bool test_flash_write_succeeds = true;
+bool test_flash_flush_succeeds = true;
+uint32_t test_flash_fail_on_write;
+
+// records the call; copies data only when it fits the record, since the test may make its length out of range
 bool board_flash_write(uint32_t addr, void const* data, uint32_t len) {
-  (void) addr;
-  (void) data;
-  (void) len;
-  return true;
+  test_flash_write_count++;
+  test_flash_write_addr = addr;
+  test_flash_write_len = len;
+  if (len <= sizeof(test_flash_write_data)) {
+    memcpy(test_flash_write_data, data, len);
+  }
+  return test_flash_write_succeeds && test_flash_write_count != test_flash_fail_on_write;
 }
 
 // not supported
@@ -40,8 +52,13 @@ void board_self_update(const uint8_t* bootloader_bin, uint32_t bootloader_len) {
   (void) bootloader_len;
 }
 
-// not supported
-void board_flash_flush(void) {}
+void board_flash_flush(void) {
+  test_flash_flush_count++;
+}
+
+bool board_flash_ok(void) {
+  return test_flash_flush_succeeds;
+}
 
 // not supported
 bool board_flash_protect_bootloader(bool protect) {

@@ -1,0 +1,277 @@
+name: HIL Comment
+
+# The rig job and the sticky report of a fork's pull request (.claude/skills/hil-contract/SKILL.md, CI). Both run from
+# the default branch: on the rig only its code runs, over the firmware the fork's HIL run built. Every artifact of that
+# run is data, never executed. hil.yml runs and reports a pull request from this repository itself.
+# download-artifact: before v7 a crafted zip entry (a/../../x) is written outside `path`, over this checkout.
+on:
+  workflow_run:
+    workflows: [HIL]
+    types: [completed]
+
+permissions:
+  contents: read
+
+env:
+  H: .claude/skills/hil-contract/scripts
+
+jobs:
+  plan:
+    if: >-
+      github.event.workflow_run.event == 'pull_request' && github.repository == 'adafruit/tinyuf2' &&
+      github.event.workflow_run.head_repository.full_name != github.repository &&
+      github.event.workflow_run.conclusion != 'cancelled'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+    outputs:
+      number: ${{ steps.resolve.outputs.number }}
+      selection: ${{ steps.artifacts.outputs.selection }}
+      boards: ${{ steps.boards.outputs.boards }}
+      builds: ${{ steps.builds.outputs.builds }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Fetch agentrc
+        run: python3 "$H"/agentrc.py fetch
+
+      # hil.yml's run-name tells apart PRs sharing this head, closed ones too as their runs are on it as well: the fork's
+      # own word, so only of an open PR of exactly this head
+      - name: Resolve the PR from the run's metadata
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+          TITLE: ${{ github.event.workflow_run.display_title }}
+        shell: bash   # -o pipefail: a failed lookup must not read as no PR
+        run: |
+          pr=$(gh api --paginate -X GET "repos/$GITHUB_REPOSITORY/pulls" -f state=all -f per_page=100 \
+                 -f head="${HEAD_REPO%%/*}:$HEAD_BRANCH" |
+                 jq -rs 'map(.[] | select(.head.sha == env.HEAD_SHA and .head.ref == env.HEAD_BRANCH and
+                                          .head.repo.full_name == env.HEAD_REPO)) |
+                         unique_by(.number) | (length > 1) as $shared |
+                         map(select(.state == "open" and
+                                    (($shared | not) or env.TITLE == "HIL PR #\(.number)")) | .number) |
+                         "number=\(.[0] // "")"')
+          echo "$pr" >> "$GITHUB_OUTPUT"
+
+      # the newest of each name, none if its digest is malformed: the fork supplies both, download-artifact logs them,
+      # and the runner takes a ##[command] anywhere in a logged line. So each is downloaded by id, looked up here by
+      # exact name
+      - name: The artifacts of the fork's run
+        id: artifacts
+        if: steps.resolve.outputs.number != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        shell: bash   # -o pipefail: a failed lookup fails plan, so a re-run of failed jobs repeats it
+        run: |
+          gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/artifacts?per_page=100" |
+            jq -s 'map(.artifacts[]) | group_by(.name) |
+                   map(max_by(.id) | select(.digest | strings | test("\\Asha256:[0-9a-f]{64}\\z")) | {(.name): .id}) |
+                   add // {}' > "$RUNNER_TEMP/artifacts.json"
+          id=$(jq '."hil-selection" // empty' "$RUNNER_TEMP/artifacts.json")
+          echo "selection=$id" >> "$GITHUB_OUTPUT"
+
+      - name: Download the selection
+        if: steps.artifacts.outputs.selection != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ steps.artifacts.outputs.selection }}
+          path: ${{ runner.temp }}/selection
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+
+      # untrusted: only boards the rig takes from a fork by this branch's roster reach the rig job
+      - name: The boards of the fork's selection
+        id: boards
+        run: |
+          python3 "$H"/hil_comment.py fork-plan --selection "$RUNNER_TEMP/selection/hil-selection.json" \
+            --roster test/hil/ci.json
+
+      # here, since the farm's hosts are not provisioned with gh
+      - name: The builds of those boards
+        id: builds
+        if: steps.boards.outputs.boards != ''
+        env:
+          BOARDS: ${{ steps.boards.outputs.boards }}
+        run: |
+          ids=$(jq -r '[.["hil-build-" + (env.BOARDS | split(" ")[])] | values] | join(",")' "$RUNNER_TEMP/artifacts.json")
+          echo "builds=$ids" >> "$GITHUB_OUTPUT"
+
+  # hil.yml's hil-run with this branch's harness, roster and agentrc pin, and the fork's firmware alone
+  hil-run-fork:
+    needs: plan
+    if: needs.plan.outputs.number != '' && needs.plan.outputs.boards != ''
+    runs-on: [ self-hosted, Linux, X64, tinyuf2 ]
+    timeout-minutes: 45
+    permissions:
+      actions: read
+      contents: read
+    # never cancelled, as hil.yml: a battery killed mid-run leaves its board for recovery
+    concurrency:
+      group: hil-run-fork-${{ needs.plan.outputs.number }}
+      cancel-in-progress: false
+    # the attempt that uploaded the artifact: a re-run of failed jobs that does not re-run this job keeps its outputs
+    outputs:
+      attempt: ${{ github.run_attempt }}
+    env:
+      BOARDS: ${{ needs.plan.outputs.boards }}
+    steps:
+      # beside hil.yml's, so either's unfinished battery blocks the board for both; named for this run, not the fork's
+      - name: Set the run directory
+        run: echo "HIL_OUT=$(dirname "$GITHUB_WORKSPACE")/hil-state/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_ENV"
+
+      # as hil.yml
+      - name: Clean workspace
+        run: |
+          ws="${{ github.workspace }}"
+          if [ -e "$ws" ]; then mv "$ws" "$ws.stale-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"; fi
+          rm -rf "$ws".stale-* 2>/dev/null ||
+            echo "::warning::$(find "$ws".stale-* ! -user "$(id -un)" -print -quit) is another user's; remove $ws.stale-* on the rig"
+          mkdir -p "$ws"
+
+      # the default branch, never the fork's ref
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Fetch the harness's inputs
+        run: |
+          git submodule update --init --depth 1 lib/uf2
+          python3 "$H"/agentrc.py fetch
+
+      # without an id the action takes every artifact of the run: skipped, the boards are not-run
+      - name: Fetch the fork's builds
+        if: needs.plan.outputs.builds != ''
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.plan.outputs.builds }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/hil-build
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+
+      - name: Battery on the rig
+        run: |
+          python3 "$H"/hil_ci.py --firmware-only --board $BOARDS --roster test/hil/ci.json --out "$HIL_OUT" \
+            --hosted "$RUNNER_TEMP/hil-build"
+
+      # as hil.yml: no report view is uploaded unless hil_ci.py decided so
+      - name: Read the report views' upload decision
+        id: views
+        if: always()
+        run: |
+          if [ "$(cat "$HIL_OUT/upload-views" 2>/dev/null)" = upload ]; then
+            echo "exclude=" >> "$GITHUB_OUTPUT"
+          else
+            echo "exclude=!$HIL_OUT/**/hil_report.md" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Upload the records, reports and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hil-run-${{ github.run_attempt }}
+          path: |
+            ${{ env.HIL_OUT }}
+            ${{ steps.views.outputs.exclude }}
+            ${{ steps.views.outcome != 'success' && format('!{0}/**/hil_report.md', env.HIL_OUT) || '' }}
+          if-no-files-found: ignore
+
+  hil-comment:
+    needs: [plan, hil-run-fork]
+    # whatever the rig job's outcome, or skipped
+    if: ${{ !cancelled() && needs.plan.outputs.number != '' }}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: write
+    # one writer per PR at a time, each checking freshness just before it posts
+    concurrency:
+      group: hil-comment-${{ needs.plan.outputs.number }}
+      cancel-in-progress: false
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PR: ${{ needs.plan.outputs.number }}
+      RUN_ID: ${{ github.event.workflow_run.id }}
+      RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+      RUN_URL: ${{ github.event.workflow_run.html_url }}
+      HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+      RIG_ATTEMPT: ${{ needs.hil-run-fork.outputs.attempt }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Fetch agentrc
+        run: |
+          dir=$(python3 "$H"/agentrc.py fetch)
+          echo "G=$dir/skills/hil/scripts/gh_pr_comment.py" >> "$GITHUB_ENV"
+
+      - name: Download the selection
+        if: needs.plan.outputs.selection != ''
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.plan.outputs.selection }}
+          path: ${{ runner.temp }}/selection
+          run-id: ${{ env.RUN_ID }}
+          github-token: ${{ github.token }}
+
+      # this run's own: the fork's run could upload a forged summary
+      - name: Download the records, reports and logs
+        if: env.RIG_ATTEMPT != ''
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: hil-run-${{ env.RIG_ATTEMPT }}
+          path: ${{ runner.temp }}/hil-out
+
+      - name: Render the report
+        run: |
+          changed=()
+          # without the list the report says so: a failed lookup never costs the hardware result
+          if gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files" --jq '.[].filename' > "$RUNNER_TEMP/changed"; then
+            changed=(--changed "$RUNNER_TEMP/changed")
+          fi
+          attempt=${RIG_ATTEMPT:-$GITHUB_RUN_ATTEMPT}
+          python3 "$H"/hil_comment.py render --summary "$RUNNER_TEMP/hil-out/summary.json" \
+            --selection "$RUNNER_TEMP/selection/hil-selection.json" --views "$RUNNER_TEMP/hil-out/upload-views" \
+            --roster test/hil/ci.json --head "$HEAD_SHA" --tested "$GITHUB_SHA" --fork-build-url "$RUN_URL" "${changed[@]}" \
+            --run-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$attempt" \
+            --run-id "$GITHUB_RUN_ID" --attempt "$attempt" --out "$RUNNER_TEMP/comment.md"
+
+      # freshness is the fork's HIL run's: a newer push, run or attempt of this PR reports instead. Its runs are those of
+      # its head repository, branch and commit, whatever the fork names them; only where PRs share the head by now, one
+      # opened since plan too, and this run has its PR's name are they told apart by it
+      - name: Post the report
+        env:
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+          TITLE: ${{ github.event.workflow_run.display_title }}
+        shell: bash   # -o pipefail: a failed lookup must not read as an unshared head
+        run: |
+          prs=$(gh api --paginate -X GET "repos/$GITHUB_REPOSITORY/pulls" -f state=all -f per_page=100 \
+                  -f head="${HEAD_REPO%%/*}:$HEAD_BRANCH" |
+                  jq -s 'map(.[] | select(.head.sha == env.HEAD_SHA and .head.ref == env.HEAD_BRANCH and
+                                          .head.repo.full_name == env.HEAD_REPO) | .number) | unique | length')
+          by_name=()
+          if [ "$prs" -gt 1 ] && [ "$TITLE" = "HIL PR #$PR" ]; then by_name=(--run-name "$TITLE"); fi
+          if why=$(python3 "$G" post --repo "$GITHUB_REPOSITORY" --pr "$PR" --header hil-report \
+                     --body-file "$RUNNER_TEMP/comment.md" --run-id "$RUN_ID" --attempt "$RUN_ATTEMPT" \
+                     --head-sha "$HEAD_SHA" --workflow hil.yml "${by_name[@]}" 2>&1); then
+            echo "$why"
+          else
+            code=$?
+            [ "$code" = 1 ] || { echo "::error title=HIL report not posted::$why"; exit "$code"; }
+            echo "::notice title=HIL report not posted::$why"
+          fi
