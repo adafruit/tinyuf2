@@ -23,8 +23,9 @@ the app's first 16 KiB, erased, as on the RT1060 (an inference from this sample 
 programmed by `loadbin` over [0x7000BF00, 0x70010004) ("1 range affected (131072 bytes)"), which erased the FCB with block
 0: a fresh session then read every flash word, the sentinels included, as 0xFF (no boot image, as on the RT1060), while
 a session whose `loadbin` compare had run ("Contents already match") read them right. The install's reset after the
-download printed "Could not find valid reset vector." then "Target halted on flash header read." (`BENIGN`, the RT1062
-note), and "Invalid flash header detected." at the implicit reset before the download while the FCB was erased. DFU came
+download printed "Could not find valid reset vector." then "Target halted on flash header read." (commissioning.md,
+J-Link transcript shape), and "Invalid flash header detected." at the implicit reset before the download while the FCB
+was erased. DFU came
 up with serial BAE96FB95AFA6DBB8F00005002001200 (volume RT1064BOOT) at 1-1.2, on the same hub (1-1) as the probe at
 1-1.1: the farm's cabling, which this contract's Limits records. The word at 0x20000FFC (the fixture's stack top, less
 4, in DTCM) took a written value and read it back, then its saved value 0, so DTCM is enabled at the ROM default; the
@@ -40,7 +41,7 @@ A bench `uhubctl` cycle, a raw hub request, that met an enumeration in progress 
 
 ## stm32f303vc
 
-On stm32f303vc, TinyUF2 write-protects its pages 0-7 at boot through the option bytes unless RCC_CSR's OBLRSTF is set, and it never clears that flag, so after any option-byte reload it skips protection until a power-on reset. A J-Link connect to a chip with that protection set prints the `BENIGN` unlock note and, read from a fresh `-device Cortex-M4` session after it, leaves the option bytes at RDP 0xAA with no WRP and flash intact (three samples, 2026-10-14). Its double-tap word is the last SRAM word, 0x20009FFC; that it survives SYSRESETREQ is undocumented (RM0316 Rev 10, DS9118, PM0214, ES0204) and inferred from the commissioning run (2026-10-14: the reset without the magic booted the app, the one with it entered DFU and consumed it).
+On stm32f303vc, TinyUF2 write-protects its pages 0-7 at boot through the option bytes unless RCC_CSR's OBLRSTF is set, and it never clears that flag, so after any option-byte reload it skips protection until a power-on reset. A J-Link connect to a chip with that protection set prints the unlock note (commissioning.md, J-Link transcript shape) and, read from a fresh `-device Cortex-M4` session after it, leaves the option bytes at RDP 0xAA with no WRP and flash intact (three samples, 2026-10-14). Its double-tap word is the last SRAM word, 0x20009FFC; that it survives SYSRESETREQ is undocumented (RM0316 Rev 10, DS9118, PM0214, ES0204) and inferred from the commissioning run (2026-10-14: the reset without the magic booted the app, the one with it entered DFU and consumed it).
 
 ## stm32f411ve_discovery
 
@@ -86,7 +87,8 @@ On metro_m4_express (2026-11-01, ci.lan, J-Link V9.78 on a J-Link OB-Mini Plus 0
 
 On ch32v407_r0 (2026-11-11, htpc, openocd 0.12.0+dev-g4c9931a, hathach/openocd `claude/wch-ch32v4x7`, on a
 WCH-LinkE E9B38F066FBB, firmware 2.22, at 5-2.4; ESIG chip ID 0x46700010, the schematic's U2 a CH32V467VET; option bytes
-0x40BF5AA5, RAM_CODE_MOD 0), TinyUF2 enumerates 239a:017d at 5-2.3, 480M, with serial 763A5E1AA7107B65, behind the same
+0x40BF5AA5, RAM_CODE_MOD 0), TinyUF2 enumerates 239a:017d at 5-2.3, 480M, with serial 763A5E1AA7107B65 (the 8-byte
+form; since e6cb28a1 TinyUF2 reports all 12 bytes), behind the same
 ganged hub as its probe. tinyusb's HIL shares the board under the same name; what it had left on the board
 before the first install is unknown, overwritten by a bench smoke test.
 
@@ -105,7 +107,8 @@ A `reset run` logs "Hart unexpectedly reset!" and then the `WCH_REEXAMINE` line;
 and abstract-command errors, so `reset run` is the system reset.
 
 On ci.lan (2026-11-12, openocd 0.12.0+dev-g4c9931a, the same probe at 21-1.3), TinyUF2 enumerates 239a:0183 at 21-1.1,
-480M, with serial 763A5E1AA7107B65, behind the same 1a40:0201 hub (21-1) as its probe and three other WCH-LinkEs. Before
+480M, with serial 763A5E1AA7107B65 (the 8-byte form), behind the same 1a40:0201 hub (21-1) as its probe and three
+other WCH-LinkEs. Before
 the first install tinyusb had left an example that enumerated nothing; its flash held "Hello from TinyUSB" (the first
 128 KiB, sha256 ad515584605d62605f0e833a2246e858f4bf97d69c2159e36f69dc647ca770cd). A word at 0x20000FFC took 0xA5C3E1F0
 and its saved value back under the hold, and the re-entry run (run-20261112-032534) passed with `controlBootedApp`,
