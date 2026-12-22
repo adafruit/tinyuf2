@@ -33,5 +33,5 @@
 - Before opening or updating a PR, follow Build and Validate.
 - PR babysitting follows agentrc's user-wide Pull requests rule and README headless PR publishing recipe. TinyUF2 `pr-babysit` args:
   `{"pr": <num>, "coderabbitTrigger": true, "protected": "^(lib/(tinyusb|uf2)|test/hil/[^/]+\\.json)$"}`; reviewers are agentrc's default.
-  (`coderabbitTrigger` gets a fix re-reviewed, so CodeRabbit's old change request does not outlive it; `protected` keeps the submodule pins and the HIL rosters out of automated fixes).
+  (`coderabbitTrigger` gets a fix re-reviewed, so CodeRabbit's old change request does not outlive it; the trigger needs `autoPush: true`, so a dry run leaves it out; `protected` keeps the submodule pins and the HIL rosters out of automated fixes).
 - The follow-up label is `follow-up`.
