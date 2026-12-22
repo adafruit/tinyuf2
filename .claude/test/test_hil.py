@@ -2368,8 +2368,9 @@ class Images(Tmp):
 
 class Citations(unittest.TestCase):
   CONTRACT = SCRIPT.parent.parent
+  # a sentence-final period ends only a capitalized label: "update.md, before running it." is prose
   CITE = re.compile(r'\b(SKILL|commissioning|bench-history|battery|harness|recovery|update)\.md'
-                    r'(?:[,:]\s+([^,;:)\n]+?)\s*[),;:]| ([A-Z][\w/-]*))')
+                    r'(?:[,:]\s+([A-Z][^,;:)\n]*?(?=\.(?:\s|$))|[^,;:)\n]+?(?=\s*[),;:]))| ([A-Z][\w/-]*))')
 
   def unresolved(self, text):
     """Citations in text whose label is no heading, bold item label or file name of the page they name."""
@@ -2385,9 +2386,11 @@ class Citations(unittest.TestCase):
 
   def test_every_citation_of_a_contract_page_names_a_section_it_has(self):
     self.assertEqual(self.unresolved('(SKILL.md, Commissioning) (SKILL.md, Commissioning: Port power) (SKILL.md Roster) '
-                                     '(battery.md, Hosted) (harness.md, WCH) (recovery.md, Limits) (update.md, Legacy)'),
+                                     '(battery.md, Hosted) (harness.md, WCH) (recovery.md, Limits) (update.md, Legacy) '
+                                     'recovery.md, Missing heading. Then recovery.md, Missing end.'),
                      ['SKILL.md: Commissioning', 'SKILL.md: Commissioning', 'SKILL.md: Roster', 'battery.md: Hosted',
-                      'harness.md: WCH', 'recovery.md: Limits', 'update.md: Legacy'])
+                      'harness.md: WCH', 'recovery.md: Limits', 'update.md: Legacy', 'recovery.md: Missing heading',
+                      'recovery.md: Missing end'])
     for f in sorted(self.CONTRACT.rglob('*')):
       if f.suffix in ('.py', '.md'):
         with self.subTest(f.relative_to(self.CONTRACT)):
