@@ -1694,7 +1694,7 @@ class JtagRoute(EspFake):
     log = self.events()
     order = ['esptool' if 'ops' in e else e['tcl'].split()[0] for e in log if 'ops' in e or e.get('tcl', 'token?') != 'token?']
     cpus = ['esp32p4.hp.cpu0'] * 2 + ['esp32p4.hp.cpu1'] * 2   # each -work-area-backup saved, then cleared
-    self.assertEqual(order, ['esptool', 'init', 'reset', 'flash', 'flash', 'target', *cpus, 'esp', 'esp', 'esp',
+    self.assertEqual(order, ['esptool', 'done?', 'reset', 'flash', 'flash', 'target', *cpus, 'esp', 'esp', 'esp',
                              *['check_image_revision', 'flash', 'esp'] * 4, 'esp32p4.hp.cpu0', 'esp32p4.hp.cpu1',
                              'flash', 'flash', 'flash', 'flash', 'reset', 'shutdown', 'esptool'])
     snap, check = [e for e in log if 'ops' in e]
@@ -1708,6 +1708,7 @@ class JtagRoute(EspFake):
       self.assertEqual(img[lo:hi], before[lo:hi])
     self.assertEqual((ev['route'], ev['wrote'], ev['readBack'], ev['operation']['cleanup']),
                      ('openocd_esp', ['0x0', '0x8000', '0xe000', '0x410000'], True, 'done'))
+    self.assertNotIn('romRewrite', ev['operation'])
     self.assertEqual((ev['security']['flashEncryption'], ev['security']['secureBoot']), ('off', 'off'))
     self.assertIn('esptool 5.2.0 on ', ev['security']['source'])   # the session's version, not the runtime check's
     self.assertIn('ROM loader: GET_SECURITY_INFO flags 0x00000000', ev['security']['source'])   # the provider's reading
@@ -1891,6 +1892,94 @@ class JtagRoute(EspFake):
     with self.assertRaisesRegex(ht.CleanupPending, 'not proven ended'):   # listed by the next access
       ht.refuse_pending(self.board)
     self.assertEqual(receipts(oe.pending(USJ).read()), [left[0]['receipt']])
+
+  def rom_rewrite(self, end):
+    """An install whose first session's flasher stub cannot map the flash, so the provider rewrites on the ROM loader:
+    `end(op)` is that rewrite's end, given its ended child's Operation. Later sessions map the flash again."""
+    oe = ht.openocd_esp()
+    rom_session = oe._rom_session
+
+    def session(serial, **kw):
+      if kw.get('what') != 'ROM rewrite':
+        return rom_session(serial, **kw)
+      os.environ.pop('FAKE_SCRIPT')
+      op = rom_session(serial, **dict(kw, ops=[]))   # the stand-in writes nothing: its security read alone
+      op.results = tuple({'op': 'write', 'size': 1} for _ in kw['ops'])
+      end(op)
+      return op
+    with mock.patch.object(oe, '_rom_session', session), \
+         mock.patch.dict(os.environ, {'FAKE_SCRIPT': json.dumps({'flash probe 0': AG.STUB_MAP_FAULT})}):
+      return self.install()
+
+  def servers(self):
+    return len([e for e in self.events() if 'pid' in e])
+
+  def test_an_install_the_provider_rewrote_on_the_rom_loader_says_so(self):
+    ev = self.rom_rewrite(lambda op: None)
+    self.assertEqual((ev['readBack'], ev['operation']['cleanup'], self.servers()), (True, 'done', 2))
+    self.assertIn('Failed to get flash maps', ev['operation']['romRewrite']['failure'])
+
+  def test_a_rom_rewrite_never_read_back_fails_the_install(self):
+    def late(op):
+      ht.openocd_esp().BOOT_SETTLE = 99   # setUp's patch restores it: no time is left for the second session
+    with self.assertRaisesRegex(ht.StepFail, 'Failed to get flash maps') as cm:
+      self.rom_rewrite(late)
+    self.assertNotIsInstance(cm.exception, ht.CleanupPending)
+    self.assertIn('unverified', cm.exception.evidence['operation']['romRewrite'])
+    self.assertEqual(self.servers(), 1)
+
+  def test_a_failed_rom_rewrite_fails_the_install_with_its_own_error(self):
+    for what, started in (('its child failed', True), ('no child started', False)):
+      def failed(op):
+        e = RuntimeError(f'esptool_session: {what}')
+        if started:
+          e.operation = op
+        raise e
+      with self.subTest(what), \
+           self.assertRaisesRegex(ht.StepFail, f'Failed to get flash maps.*ROM rewrite: .*{what}') as cm:
+        self.rom_rewrite(failed)
+      self.assertNotIsInstance(cm.exception, ht.CleanupPending)
+      op = cm.exception.evidence['operation']
+      self.assertEqual((set(op['romRewrite']), 'attempts' in op), ({'session', 'failure'}, started))
+      self.assertEqual((ht.outstanding_sessions(self.board), self.bat.kept, ht.RUN_LEFT), ([], [], {}))
+    self.assertIn('{"op": "write", "addr": 0}', (self.work / 'hil.log').read_text())
+
+  def pending_rewrite(self, carried):
+    """A ROM rewrite not proven ended, listed by the provider; its Operation `carried` by the exception or not."""
+    oe = ht.openocd_esp()
+    receipt = {'token': 'r1', 'supervisor': {'pid': 9}, 'lock': str(self.tmp / 'hil_op_r1.lock'),
+               'record': str(self.tmp / 'hil_op_r1.json')}
+
+    def left(op):
+      e = RuntimeError('esptool_session: not proven ended')
+      oe.pending(USJ).add([{'receipt': receipt}])
+      if carried:
+        op.cleanup, op.receipts = 'pending', (receipt,)
+        e.operation = op
+      raise e
+    with self.assertRaisesRegex(ht.CleanupPending, 'ROM rewrite is not proven ended') as cm:
+      self.rom_rewrite(left)
+    op = cm.exception.evidence['operation']
+    self.assertEqual(('romRewrite' in op, 'attempts' in op), (True, carried))
+    self.assertEqual([k['survivors'] for k in self.bat.kept], [ht.outstanding_sessions(self.board)])
+    with self.assertRaisesRegex(ht.CleanupPending, 'no session may overlap it'):
+      self.bat.tool.run(ht.preserved_ops(self.board['regions']['preserved']), 'hard-reset')
+
+  def test_a_rom_rewrite_whose_child_is_not_proven_ended_is_cleanup_pending(self):
+    self.pending_rewrite(True)
+
+  def test_a_rom_rewrite_that_raised_with_no_operation_but_left_one_listed_is_cleanup_pending(self):
+    self.pending_rewrite(False)
+
+  def test_a_session_left_pending_after_a_rom_rewrite_keeps_the_rewrite_in_its_evidence(self):
+    oe = ht.openocd_esp()
+
+    def stuck(op):   # setUp's patches restore both
+      os.environ['FAKE_IGNORE_SHUTDOWN'], oe.CLEANUP_TIMEOUT = '1', 0.7
+    with self.assertRaisesRegex(ht.CleanupPending, 'openocd_esp session is not ended') as cm:
+      self.rom_rewrite(stuck)
+    self.assertEqual((cm.exception.evidence['operation']['cleanup'], self.servers()), ('pending', 2))
+    self.assertIn('romRewrite', cm.exception.evidence['operation'])
 
   def test_the_operations_own_write_ahead_entries_never_refuse_it_or_what_follows(self):
     oe, seen = ht.openocd_esp(), {}

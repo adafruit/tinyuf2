@@ -972,9 +972,10 @@ def text(out, encoding='utf-8'):
 
 def operation_record(op):
   """What the report keeps of a provider operation: each attempt's kind and exit, never their output joined (the
-  transcripts are in hil.log), its cleanup and any outstanding session's receipt."""
+  transcripts are in hil.log), its cleanup, any outstanding session's receipt and the ROM rewrite before its session."""
   return {'attempts': [{'kind': a.kind, 'exit': a.result.returncode} for a in op.attempts], 'cleanup': op.cleanup,
-          **({'receipts': [str(r) for r in op.receipts]} if op.receipts else {})}
+          **({'receipts': [str(r) for r in op.receipts]} if op.receipts else {}),
+          **{k: v for k, v in getattr(op, 'session', {}).items() if k == 'romRewrite'}}
 
 
 def log_operation(log, op, ops):
@@ -3249,10 +3250,18 @@ class EspBattery(Battery):
         op = openocd_esp().flash_openocd_esp(self.b['route'], segments, security=read, workdir=str(self.dir),
                                              timeout=OPENOCD_TIMEOUT, retains_lock=True)
       except BaseException as e:
-        keep_left(self.b, getattr(e, 'operation', None))
+        op = getattr(e, 'operation', None)
+        keep_left(self.b, op)
         if isinstance(e, Interrupted) or not isinstance(e, Exception):
           raise
-        if (op := getattr(e, 'operation', None)) is None:
+        if (rewrite := getattr(e, 'rom_rewrite', None)) is not None:   # `op`: its esptool child's, which has no session
+          log_operation(self.log, op, [{'op': 'write', 'addr': s['offset']} for s in segments])
+          record = {'operation': {**(operation_record(op) if op is not None else {}), 'romRewrite': rewrite}}
+          if (op is not None and op.cleanup != 'done') or outstanding_sessions(self.b):
+            raise CleanupPending(f'the ROM rewrite is not proven ended ({e}): cleanup pending', record) from None
+          raise StepFail(f'the openocd_esp flash failed ({rewrite["failure"]}), then its ROM rewrite: {e}',
+                         record) from None
+        if op is None:
           raise StepFail(f'openocd_esp refused the flash before starting: {e}') from None
         error = e   # after the start: a failed session, or a latch the record could not take (the provider holds it)
       keep_left(self.b, op)
