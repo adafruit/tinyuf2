@@ -128,7 +128,7 @@ FLASH_SCRIPT = 'tinyuf2.jlink'   # the J-Link flash target's own command file: t
 # sector board_flash.c erases and programs is its _flash_cache's size (flashCache); every other port's is a self_update app
 UPDATE_PORTS = {'mimxrt10xx'}
 CI_DONE_WAIT = 5   # s for hil_ci.py's `.done` once its battery's lock is free (run_task)
-# the interrupt's raw write (SKILL.md Update, step 5): its alternating passes, its byte offset on the drive (TinyUF2
+# the interrupt's raw write (update.md, interrupt): its alternating passes, its byte offset on the drive (TinyUF2
 # takes a UF2 block anywhere: src/ghostfat.c uf2_write_block) and the child's bound in s
 INTERRUPT_PASSES, INTERRUPT_OFFSET, INTERRUPT_TIMEOUT = 25, 0x100000, 120
 CONFINED_FILES = ('/etc/ld.so.cache', '/etc/mtools.conf', '/etc/localtime')   # what mcopy reads beside /usr
@@ -1160,7 +1160,7 @@ def keep_build(survivors, code=0):
 # ------------------------------------------------------------------ probe
 
 def died_at_probe_connect(code, out, probe):
-  """libjlinkarm's crash at the probe connect (SKILL.md, Limits): SIGSEGV or SIGABRT with this probe's
+  """libjlinkarm's crash at the probe connect (battery.md, Limits): SIGSEGV or SIGABRT with this probe's
   serial as the last J-Link line, before any target connect, so the session changed nothing and may run again.
   Any other death leaves the target's state unknown."""
   lines = [x.strip() for x in out.splitlines() if x.strip() and not re.match(r'(double free|free\(\)|malloc|corrupted )', x)]
@@ -1528,8 +1528,8 @@ def port_dir(cfg):
 
 
 class PortPower:
-  """The roster's usbPower (SKILL.md Hosts/rosters): while DFU is awaited, the hub port's sysfs `disable` is written 1
-  then 0 once the port sat in state "default" for STUCK s of this wait, at most once per GAP s."""
+  """The roster's usbPower (commissioning.md, Roster entry): while DFU is awaited, the hub port's sysfs `disable` is
+  written 1 then 0 once the port sat in state "default" for STUCK s of this wait, at most once per GAP s."""
   STUCK, GAP, OFF, TIMEOUT = 2.0, 10.0, 1, 15
   RESTORED = {True: 'restored', False: 'NOT restored', None: 'not attempted: a cycle child survived'}
   # each write and its read-back in a bounded child: both take the hub's lock and talk to the hub
@@ -2640,8 +2640,8 @@ class Battery:
       raise missed
 
   def update_to(self, img):
-    """An updater copied through the drive, observed by the drive naming its version, never by DFU leaving (SKILL.md
-    Update, step 3); the probe then verifies its BIN and resets, and the drive must name it again."""
+    """An updater copied through the drive, observed by the drive naming its version, never by DFU leaving
+    (update.md, update-variant); the probe then verifies its BIN and resets, and the drive must name it again."""
     ev = {'copy': self.copy(img['uf2'], len(img['blocks']), leaves=False)}
     ev['dfu'] = self.await_version(img['version'])
     self.verify_flash([(self.f['binBase'], img['bin'])])
@@ -2671,7 +2671,7 @@ class Battery:
                    last.evidence if last else {})
 
   def interrupt(self, u):
-    """An update interrupted mid-write (SKILL.md Update, step 5): interleaved() written raw by a bounded child, the
+    """An update interrupted mid-write (update.md, interrupt): interleaved() written raw by a bounded child, the
     probe's SYSRESETREQ session started once inflight_writes shows it in flight. `writeInFlight` is their host-side
     overlap, without which the step fails as NotInterrupted; the USB port (UsbWatch) is recorded, never required."""
     dev = block_device(self.usb_path)
