@@ -775,6 +775,11 @@ class HilSelection(unittest.TestCase):
                      {'ports/mimxrt10xx/boards/imxrt1064_evk/board.cmake':
                         f'no {self.config} board builds ports/mimxrt10xx/boards/imxrt1064_evk/board.cmake'})
 
+  def test_each_cmake_file_of_a_port_without_a_roster_board_is_uncovered(self):
+    paths = ['ports/stm32f4/CMakeLists.txt', 'ports/stm32f4/family.cmake']
+    h = self.hil(*paths)
+    self.assertEqual((h['boards'], [u['target'] for u in h['uncovered']]), ([], paths))
+
   def test_port_apps_are_outside_the_hil_build(self):
     self.roster.write_text(json.dumps({'boards': [{'name': 'imxrt1060_evk'}]}))
     h = self.hil('ports/mimxrt10xx/apps/factory_test/CMakeLists.txt')
