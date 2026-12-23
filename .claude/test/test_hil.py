@@ -2797,6 +2797,11 @@ class CopyFlush(Tmp):
       with self.subTest(err), self.assertRaisesRegex(ht.StepFail, 'disappeared before its flush and the DFU device'):
         self.copy(flush_out(ht.FLUSH_GONE, 'open', err))
 
+  def test_a_flushed_copy_fails_when_dfu_never_leaves(self):
+    self.left = False
+    with self.assertRaisesRegex(ht.StepFail, '^the DFU device leaving not seen'):
+      self.copy()
+
   def test_any_other_flush_failure_fails_the_copy_though_dfu_left(self):
     for phase, err in (('open', 'EACCES'), ('fsync', 'EIO')):
       with self.subTest(err), self.assertRaisesRegex(ht.StepFail, 'flushing .* failed') as cm:
