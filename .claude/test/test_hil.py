@@ -3801,6 +3801,8 @@ class RunBoard(BoardRun):
          mock.patch.object(ht.Battery, 'restore', lambda bat, _, version: restore(bat, files, version)):
       row, code = ht.run_board(self.args, self.board, self.facts, self.helper, self.tmp)
     self.assertEqual((code, 'operation' in row['cleanup']['evidence']), (4, True))
+    # a fixed path: TMPDIR's length would move the verdict's cut
+    row['lock']['describe'] = f'{BOARD}: lock released, failure logged in /tmp/locks/{BOARD}.cleanup.jsonl'
     self.assertIn('Programming failed.', ht.run_report.verdict(code, {'results': [row]}, BOARD)[1])
 
   def test_the_restore_reflashes_through_a_build_lock_this_process_kept_once_its_survivor_ended(self):
