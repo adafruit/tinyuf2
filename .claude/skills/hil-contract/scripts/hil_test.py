@@ -169,8 +169,8 @@ def keeping(ev):
   """`ev`, what was recorded before the checks inside, kept beside the evidence of the one that fails."""
   try:
     yield
-  except StepFail as e:
-    e.evidence = {**ev, **e.evidence}
+  except (StepFail, Interrupted) as e:   # an Interrupted has no evidence of its own
+    e.evidence = {**ev, **getattr(e, 'evidence', {})}
     raise
 
 
@@ -3271,7 +3271,8 @@ class EspBattery(Battery):
           raise
         if (rewrite := getattr(e, 'rom_rewrite', None)) is not None:   # `op`: its esptool child's, which has no session
           log_operation(self.log, op, [{'op': 'write', 'addr': s['offset']} for s in segments])
-          record = {'operation': {**(operation_record(op) if op is not None else {}), 'romRewrite': rewrite}}
+          record = {'operation': {**(operation_record(op) if op is not None else {}), 'romRewrite': rewrite},
+                    'beforeTarget': False}
           if (op is not None and op.cleanup != 'done') or outstanding_sessions(self.b):
             raise CleanupPending(f'the ROM rewrite is not proven ended ({e}): cleanup pending', record) from None
           raise StepFail(f'the openocd_esp flash failed ({rewrite["failure"]}), then its ROM rewrite: {e}',
@@ -3283,7 +3284,8 @@ class EspBattery(Battery):
       seen.append(op)
       if op.cleanup != 'done' or outstanding_sessions(self.b):
         raise CleanupPending(f'the openocd_esp session is not ended ({error or op.session.get("failure")}): cleanup '
-                             f'pending, receipt {op.session.get("receipt")}', {'operation': operation_record(op)})
+                             f'pending, receipt {op.session.get("receipt")}',
+                             {'operation': operation_record(op), 'beforeTarget': False})
       return op
     ev = self.flash_target(files['flash'], flash, lambda code, out: judge_openocd_esp(seen[-1]), lambda code, out: False,
                            'openocd_esp', OPENOCD_TIMEOUT)

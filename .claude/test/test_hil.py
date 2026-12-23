@@ -1936,6 +1936,10 @@ class JtagRoute(EspFake):
     self.assertEqual((ev['route'], ev['security']['flashEncryption'], ev['esptool'], 'log' in ev['jtag']),
                      ('openocd_esp', 'off', self.runtime['version'], True))
     self.assertNotIn('readBack', ev)
+    with mock.patch.object(ht, 'esp_verify', side_effect=ht.Interrupted('SIGTERM')), \
+         self.assertRaisesRegex(ht.Interrupted, '^SIGTERM$') as cm:
+      self.rom_rewrite(lambda op: None)
+    self.assertIn('romRewrite', getattr(cm.exception, 'evidence', {}).get('operation', {}))
 
   def test_a_restore_the_provider_rewrote_on_the_rom_loader_says_so_passed_or_failed(self):
     def restore():
@@ -1962,6 +1966,10 @@ class JtagRoute(EspFake):
           ev = cm.exception.evidence
           self.assertEqual(ev['own'], failing)
         self.assertIn('Failed to get flash maps', ev['operation']['romRewrite']['failure'])
+    with mock.patch.multiple(ht.EspBattery, **dict(ok, copy=mock.Mock(side_effect=ht.Interrupted('SIGTERM')))), \
+         self.assertRaisesRegex(ht.Interrupted, '^SIGTERM$') as cm:
+      self.rom_rewrite(lambda op: None, restore)
+    self.assertIn('romRewrite', getattr(cm.exception, 'evidence', {}).get('operation', {}))
 
   def test_a_rom_rewrite_never_read_back_fails_the_install(self):
     def late(op):
@@ -1985,6 +1993,7 @@ class JtagRoute(EspFake):
       self.assertNotIsInstance(cm.exception, ht.CleanupPending)
       op = cm.exception.evidence['operation']
       self.assertEqual((set(op['romRewrite']), 'attempts' in op), ({'session', 'failure'}, started))
+      self.assertIs(cm.exception.evidence.get('beforeTarget'), False)
       self.assertEqual((ht.outstanding_sessions(self.board), self.bat.kept, ht.RUN_LEFT), ([], [], {}))
     self.assertIn('{"op": "write", "addr": 0}', (self.work / 'hil.log').read_text())
 
@@ -2005,6 +2014,7 @@ class JtagRoute(EspFake):
       self.rom_rewrite(left)
     op = cm.exception.evidence['operation']
     self.assertEqual(('romRewrite' in op, 'attempts' in op), (True, carried))
+    self.assertIs(cm.exception.evidence.get('beforeTarget'), False)
     self.assertEqual([k['survivors'] for k in self.bat.kept], [ht.outstanding_sessions(self.board)])
     with self.assertRaisesRegex(ht.CleanupPending, 'no session may overlap it'):
       self.bat.tool.run(ht.preserved_ops(self.board['regions']['preserved']), 'hard-reset')
@@ -2024,6 +2034,7 @@ class JtagRoute(EspFake):
       self.rom_rewrite(stuck)
     self.assertEqual((cm.exception.evidence['operation']['cleanup'], self.servers()), ('pending', 2))
     self.assertIn('romRewrite', cm.exception.evidence['operation'])
+    self.assertIs(cm.exception.evidence.get('beforeTarget'), False)
 
   def test_the_operations_own_write_ahead_entries_never_refuse_it_or_what_follows(self):
     oe, seen = ht.openocd_esp(), {}
