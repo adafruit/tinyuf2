@@ -3719,8 +3719,9 @@ def clean_up(row, code, bat, files):
     stuck += [x for x in settle_children() + pending if x not in stuck]
     row['cleanup'] = {'pass': False, 'state': 'pending' if pending else 'unknown' if bat.touched else 'untouched',
                       # before the evidence: hil_run_report.verdict cuts this dict's text short
-                      'detail': f'{type(e).__name__}: {e}', 'evidence': getattr(e, 'evidence', {}),
-                      'survivors': stuck, **({'receipts': [s.get('receipt') for s in pending]} if pending else {})}
+                      'detail': f'{type(e).__name__}: {e}', 'survivors': stuck,
+                      **({'receipts': [s.get('receipt') for s in pending]} if pending else {}),
+                      'evidence': getattr(e, 'evidence', {})}
     row['pass'] = False
     return 4
   return code

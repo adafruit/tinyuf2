@@ -3680,6 +3680,7 @@ class RunBoard(BoardRun):
       row, code = ht.run_board(self.args, self.board, self.facts, self.helper, self.tmp)
     self.assertEqual((code, row['cleanup']['pass'], row['cleanup']['survivors'], row['cleanup']['evidence']),
                      (4, False, left, op))
+    self.assertIn("'pid': 99", ht.run_report.verdict(code, {'results': [row]}, BOARD)[1])
 
   def test_the_restore_reflashes_through_a_build_lock_this_process_kept_once_its_survivor_ended(self):
     root = self.tmp / 'build'
