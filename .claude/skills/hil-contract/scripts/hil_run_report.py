@@ -65,7 +65,7 @@ def failure_text(f):
 
 
 def previous_failures(row):
-  """The open cleanup failures a run found on its board as it took it (SKILL.md Results), '' when none."""
+  """The open cleanup failures a run found on its board as it took it (battery.md, Report fields), '' when none."""
   f = row.get('previousCleanupFailure')
   if f is None:
     return ''
@@ -80,13 +80,13 @@ def lock_of(row):
 
 def diagnostics(row):
   """What a run could not record, and an older runner's pending mark it met, beside its verdict, which they never
-  change (SKILL.md Results), as `key: text`: `legacyPending`, each non-empty `*Note` and a manual body's `logError`;
-  the lock's end (`describe`) when it did not end cleanly, logged a failure, was bypassed or met errors, or an older
-  runner's cleanup holder still holding the board; and each of its `restoreNotes`."""
+  change (battery.md, Report fields), as `key: text`: `legacyPending`, each non-empty `*Note` and a manual
+  body's `logError`; the lock's end (`describe`) when it did not end cleanly, logged a failure, was bypassed or met
+  errors, or an older runner's cleanup holder still holding the board; and each of its `restoreNotes`."""
   lock = lock_of(row)
   notes = [f'{k}: {v}' for k, v in row.items() if v and (k.endswith('Note') or k in ('legacyPending', 'logError'))]
   cleanup = row.get('cleanup') if isinstance(row.get('cleanup'), dict) else {}
-  if cleanup.get('heldAfter') or cleanup.get('holder'):   # SKILL.md Recovery, Legacy
+  if cleanup.get('heldAfter') or cleanup.get('holder'):   # recovery.md, Legacy
     notes.append(f'lock: board held by an older runner\'s cleanup holder {cleanup.get("holder") or ""}'.rstrip())
   if lock.get('endedCleanly') is False or lock.get('failureLogged') is not None or lock.get('bypassed') or \
      lock.get('errors'):

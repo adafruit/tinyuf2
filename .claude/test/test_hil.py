@@ -1202,6 +1202,10 @@ class EspFlash(EspFake):
     self.assertEqual((ev['wrote'], ev['operation']), (['0x0', '0x8000', '0xe000', '0x410000'],
                                                      {'attempts': [{'kind': 'exited', 'exit': 0}], 'cleanup': 'done'}))
     self.assertEqual((ev['esptool'], ev['esptoolPath']), (self.runtime['version'], 'esptool'))
+    with mock.patch.object(ht, 'esptool_evidence', side_effect=ht.Interrupted('SIGTERM')), \
+         self.assertRaises(ht.Interrupted) as cm:
+      self.install()
+    self.assertEqual(getattr(cm.exception, 'evidence', {}).get('operation'), ev['operation'])
 
   def test_flash_args_are_read_under_the_build_lock_from_bytes_that_hash_as_recorded(self):
     fa, files = self.tmp / 'b' / 'flash_args', self.files()
@@ -1220,8 +1224,8 @@ class EspFlash(EspFake):
     fa = self.tmp / 'b' / 'flash_args'
     check = ht.Battery.check_inputs
 
-    def changed(flash, when, ev=None):
-      check(flash, when, ev)
+    def changed(flash, when):
+      check(flash, when)
       if when == 'before the flash':
         fa.write_text(fa.read_text().replace('0x410000', '0x400000'))
     with mock.patch.object(ht.Battery, 'check_inputs', staticmethod(changed)), \
@@ -1246,8 +1250,11 @@ class EspFlash(EspFake):
   def test_a_bad_read_back_or_a_touched_preserved_region_fails_the_install(self):
     for env, err in (({'FAKE_ESP_CORRUPT': '0x410000'}, 'tinyuf2.bin does not read back as written'),
                      ({'FAKE_ESP_SPILL': '1'}, 'preserved region changed by the end of the install')):
-      with self.subTest(err), mock.patch.dict(os.environ, env), self.assertRaisesRegex(ht.StepFail, err):
+      with self.subTest(err), mock.patch.dict(os.environ, env), self.assertRaisesRegex(ht.StepFail, err) as cm:
         self.install()
+      ev = cm.exception.evidence   # the check's own beside the flash's
+      self.assertEqual((ev['operation']['attempts'], ev['esptool'], 'addr' in ev or 'before' in ev),
+                       ([{'kind': 'exited', 'exit': 0}], self.runtime['version'], True))
 
   def test_a_failed_or_timed_out_flash_fails_touched_with_its_operation(self):
     for what, result, err in (('exit 2', (2, 'A fatal error occurred: Failed to connect\n'), 'the esptool flash failed'),
@@ -1694,7 +1701,7 @@ class JtagRoute(EspFake):
     log = self.events()
     order = ['esptool' if 'ops' in e else e['tcl'].split()[0] for e in log if 'ops' in e or e.get('tcl', 'token?') != 'token?']
     cpus = ['esp32p4.hp.cpu0'] * 2 + ['esp32p4.hp.cpu1'] * 2   # each -work-area-backup saved, then cleared
-    self.assertEqual(order, ['esptool', 'init', 'reset', 'flash', 'flash', 'target', *cpus, 'esp', 'esp', 'esp',
+    self.assertEqual(order, ['esptool', 'done?', 'reset', 'flash', 'flash', 'target', *cpus, 'esp', 'esp', 'esp',
                              *['check_image_revision', 'flash', 'esp'] * 4, 'esp32p4.hp.cpu0', 'esp32p4.hp.cpu1',
                              'flash', 'flash', 'flash', 'flash', 'reset', 'shutdown', 'esptool'])
     snap, check = [e for e in log if 'ops' in e]
@@ -1708,6 +1715,7 @@ class JtagRoute(EspFake):
       self.assertEqual(img[lo:hi], before[lo:hi])
     self.assertEqual((ev['route'], ev['wrote'], ev['readBack'], ev['operation']['cleanup']),
                      ('openocd_esp', ['0x0', '0x8000', '0xe000', '0x410000'], True, 'done'))
+    self.assertNotIn('romRewrite', ev['operation'])
     self.assertEqual((ev['security']['flashEncryption'], ev['security']['secureBoot']), ('off', 'off'))
     self.assertIn('esptool 5.2.0 on ', ev['security']['source'])   # the session's version, not the runtime check's
     self.assertIn('ROM loader: GET_SECURITY_INFO flags 0x00000000', ev['security']['source'])   # the provider's reading
@@ -1892,6 +1900,240 @@ class JtagRoute(EspFake):
       ht.refuse_pending(self.board)
     self.assertEqual(receipts(oe.pending(USJ).read()), [left[0]['receipt']])
 
+  def rom_rewrite(self, end, run=None):
+    """An install (or `run`, a restore) whose first session's flasher stub cannot map the flash, so the provider
+    rewrites on the ROM loader: `end(op)` is that rewrite's end, given its ended child's Operation. Later sessions map
+    the flash again."""
+    oe = ht.openocd_esp()
+    rom_session = oe._rom_session
+
+    def session(serial, **kw):
+      if kw.get('what') != 'ROM rewrite':
+        return rom_session(serial, **kw)
+      os.environ.pop('FAKE_SCRIPT')
+      op = rom_session(serial, **dict(kw, ops=[]))   # the stand-in writes nothing: its security read alone
+      op.results = tuple({'op': 'write', 'size': 1} for _ in kw['ops'])
+      end(op)
+      return op
+    with mock.patch.object(oe, '_rom_session', session), \
+         mock.patch.dict(os.environ, {'FAKE_SCRIPT': json.dumps({'flash probe 0': AG.STUB_MAP_FAULT})}):
+      return (run or self.install)()
+
+  def servers(self):
+    return len([e for e in self.events() if 'pid' in e])
+
+  def test_an_install_the_provider_rewrote_on_the_rom_loader_says_so(self):
+    ev = self.rom_rewrite(lambda op: None)
+    self.assertEqual((ev['readBack'], ev['operation']['cleanup'], self.servers()), (True, 'done', 2))
+    self.assertIn('Failed to get flash maps', ev['operation']['romRewrite']['failure'])
+
+  def test_a_preservation_check_failed_after_a_rom_rewrite_keeps_the_rewrite_in_its_evidence(self):
+    def spill(op):
+      img = bytearray(self.flash.read_bytes())
+      img[0x9000] ^= 0xff
+      self.flash.write_bytes(img)
+    with self.assertRaisesRegex(ht.StepFail, '^a preserved region changed by the end of the install$') as cm:
+      self.rom_rewrite(spill)
+    ev = cm.exception.evidence
+    self.assertIn('Failed to get flash maps', ev['operation']['romRewrite']['failure'])
+    self.assertNotEqual(ev['before'], ev['after'])
+    self.assertEqual((ev['route'], ev['security']['flashEncryption'], ev['esptool'], 'log' in ev['jtag']),
+                     ('openocd_esp', 'off', self.runtime['version'], True))
+    self.assertNotIn('readBack', ev)
+    with mock.patch.object(ht, 'esp_verify', side_effect=ht.Interrupted('SIGTERM')), \
+         self.assertRaisesRegex(ht.Interrupted, '^SIGTERM$') as cm:
+      self.rom_rewrite(lambda op: None)
+    self.assertIn('romRewrite', getattr(cm.exception, 'evidence', {}).get('operation', {}))
+
+  def test_a_restore_the_provider_rewrote_on_the_rom_loader_says_so_passed_or_failed(self):
+    def restore():
+      self.bat = ht.EspBattery(self.board, self.facts, self.work)
+      return self.bat.restore(dict(self.files(), blinky=None, blinkyBlocks=2), 'v1')
+
+    def fails(what):
+      def fail(*a, **k):
+        raise ht.StepFail(f'{what} failed', {'own': what})
+      return fail
+    ok = {'dfu_after_install': lambda *a: {'usb': '1-2'}, 'copy': lambda *a: {'blocks': 2}, 'after_copy': lambda *a: {}}
+    for failing in (None, 'dfu_after_install', 'copy', 'after_copy', 'stays_away'):
+      with self.subTest(failing), contextlib.ExitStack() as patches:
+        for name, stub in ok.items():
+          patches.enter_context(mock.patch.object(ht.EspBattery, name, fails(name) if name == failing else stub))
+        patches.enter_context(mock.patch.object(ht, 'stays_away', fails(failing) if failing == 'stays_away' else
+                                                lambda *a: None))
+        if failing is None:
+          ev = self.rom_rewrite(lambda op: None, restore)['evidence']
+          self.assertEqual((ev['dfu'], ev['copy'], ev['route'], ev['readBack']), ('1-2', {'blocks': 2}, 'openocd_esp', True))
+        else:
+          with self.assertRaisesRegex(ht.StepFail, f'^{failing} failed$') as cm:
+            self.rom_rewrite(lambda op: None, restore)
+          ev = cm.exception.evidence
+          self.assertEqual((ev['own'], ev.get('dfu')), (failing, None if failing == 'dfu_after_install' else '1-2'))
+        self.assertIn('Failed to get flash maps', ev['operation']['romRewrite']['failure'])
+    with mock.patch.multiple(ht.EspBattery, **dict(ok, copy=mock.Mock(side_effect=ht.Interrupted('SIGTERM')))), \
+         self.assertRaisesRegex(ht.Interrupted, '^SIGTERM$') as cm:
+      self.rom_rewrite(lambda op: None, restore)
+    self.assertIn('romRewrite', getattr(cm.exception, 'evidence', {}).get('operation', {}))
+    self.assertEqual(cm.exception.evidence.get('dfu'), '1-2')
+
+  def test_an_interrupt_anywhere_after_the_flash_keeps_its_record(self):
+    def once(real, when=lambda *a: True):   # `real`, interrupted at its first call `when` holds for
+      fired = []
+
+      def call(*a, **k):
+        if when(*a) and not fired:
+          fired.append(1)
+          raise ht.Interrupted('SIGTERM')
+        return real(*a, **k)
+      return call
+
+    @contextlib.contextmanager
+    def deferred(how):   # a signal the masked cleanup deferred, delivered as it unblocks
+      yield
+      raise ht.Interrupted('SIGTERM')
+    outstanding = mock.patch.object(ht, 'outstanding_sessions', once(ht.outstanding_sessions,
+                                                                     lambda *a: self.servers() == servers + 2))
+    failed = mock.patch.object(ht, 'judge_openocd_esp', side_effect=lambda op: (_ for _ in ()).throw(ht.StepFail('failed')))
+    unblocked = mock.patch.object(ht, 'signals', deferred)
+    for what, patches in (
+        ('the sessions left read', (outstanding,)),
+        ('its verdict', (mock.patch.object(ht, 'judge_openocd_esp', once(ht.judge_openocd_esp)),)),
+        ('its inputs hashed again', (mock.patch.object(ht.Battery, 'check_inputs', staticmethod(once(
+          ht.Battery.check_inputs, lambda flash, when, *a: when == 'while flashing'))),)),
+        ('its children settled', (unblocked,)),
+        ("a failed one's children settled", (failed, unblocked)),
+        ('the esptool named', (mock.patch.object(ht, 'esptool_evidence', once(ht.esptool_evidence)),))):
+      servers = self.servers()
+      with self.subTest(what), contextlib.ExitStack() as stack:
+        for p in patches:
+          stack.enter_context(p)
+        with self.assertRaisesRegex(ht.Interrupted, '^SIGTERM$') as cm:
+          self.rom_rewrite(lambda op: None)
+        self.assertIn('romRewrite', getattr(cm.exception, 'evidence', {}).get('operation', {}))
+
+  def test_an_interrupted_rom_rewrite_keeps_what_the_provider_recorded(self):
+    for what, exc, started, kept in (('its child started', ht.Interrupted, True, True),
+                                     ('no child started', ht.Interrupted, False, True),
+                                     ('no Interrupted', KeyboardInterrupt, True, False)):
+      raised = exc('SIGTERM')
+
+      def cut_short(op):
+        if started:
+          raised.operation = op
+        raise raised
+      with self.subTest(what), self.assertRaises(exc) as cm:
+        self.rom_rewrite(cut_short)
+      self.assertIs(cm.exception, raised)
+      op = getattr(raised, 'evidence', {}).get('operation', {})
+      self.assertEqual(('romRewrite' in op, 'attempts' in op), (kept, kept and started))
+
+  def test_a_run_interrupted_after_a_rom_rewrite_publishes_the_rewrite_and_no_failed_step(self):
+    restore_signals(self)
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, ht.TERM_SIGNALS)
+    self.addCleanup(ht.INTERRUPTS.clear)
+    helper = pinned_helper(self, self.tmp / 'locks')
+    out = io.StringIO()
+
+    def run():
+      return ht.main(['run', '-b', S3, '--build-record', 'r.json', '--run-root', str(self.tmp / 'runs'),
+                      str(route_roster(self.tmp))])
+    with contextlib.redirect_stdout(out), \
+         mock.patch.multiple(ht, load_helper=lambda: helper, select_route=lambda *a, **k: self.board,
+                             pin_records=mock.Mock(), board_layout=lambda *a: self.facts, check_pyusb=mock.Mock(),
+                             probe_busy=lambda b: [],
+                             admit_record=lambda *a: (dict(self.files(), appChunks=[], nonceOffset=0), {'version': 'v1'}),
+                             esp_verify=lambda *a: os.kill(os.getpid(), signal.SIGTERM)), \
+         mock.patch.object(ht.EspBattery, 'restore', lambda *a: {'pass': True, 'state': 'blinky copied', 'evidence': {}}):
+      code = self.rom_rewrite(lambda op: None, run)
+    doc = json.loads(Path(json.loads(out.getvalue().splitlines()[-1])['reportPath']).read_text())
+    row, = doc['results']
+    self.assertEqual((code, doc['_hil']['termination'], row['pass'], row['steps'], row['cleanup']['pass']),
+                     (1, 'aborted', False, [], True))
+    self.assertEqual(ht.run_report.verdict(code, doc, S3),
+                     ('blocker', 'aborted: install: Interrupted: interrupted by SIGTERM'))
+    self.assertIn('Failed to get flash maps', row.get('evidence', {}).get('operation', {}).get('romRewrite', {}).get('failure', ''))
+
+  def test_a_rom_rewrite_never_read_back_fails_the_install(self):
+    def late(op):
+      ht.openocd_esp().BOOT_SETTLE = 99   # setUp's patch restores it: no time is left for the second session
+    with self.assertRaisesRegex(ht.StepFail, 'Failed to get flash maps') as cm:
+      self.rom_rewrite(late)
+    self.assertNotIsInstance(cm.exception, ht.CleanupPending)
+    self.assertIn('unverified', cm.exception.evidence['operation']['romRewrite'])
+    self.assertEqual(self.servers(), 1)
+
+  def test_an_interrupt_while_a_failed_rom_rewrite_is_judged_keeps_the_rewrite(self):
+    for what, started in (('log_operation', True), ('outstanding_sessions', False)):
+      def failed(op):
+        e = RuntimeError('esptool_session: failed')
+        if started:
+          e.operation = op
+        # the second: flash_target's own read of the sessions left
+        stack.enter_context(mock.patch.object(ht, what, side_effect=[ht.Interrupted('SIGTERM'), []]))
+        raise e
+      with self.subTest(what), contextlib.ExitStack() as stack, \
+           self.assertRaisesRegex(ht.Interrupted, '^SIGTERM$') as cm:
+        self.rom_rewrite(failed)
+      with self.subTest(what):
+        ev = getattr(cm.exception, 'evidence', {})
+        self.assertEqual(('romRewrite' in ev.get('operation', {}), ev.get('beforeTarget')), (True, False))
+
+  def test_a_failed_rom_rewrite_fails_the_install_with_its_own_error(self):
+    for what, started in (('its child failed', True), ('no child started', False)):
+      def failed(op):
+        e = RuntimeError(f'esptool_session: {what}')
+        if started:
+          e.operation = op
+        raise e
+      with self.subTest(what), \
+           self.assertRaisesRegex(ht.StepFail, f'Failed to get flash maps.*ROM rewrite: .*{what}') as cm:
+        self.rom_rewrite(failed)
+      self.assertNotIsInstance(cm.exception, ht.CleanupPending)
+      op = cm.exception.evidence['operation']
+      self.assertEqual((set(op['romRewrite']), 'attempts' in op), ({'session', 'failure'}, started))
+      self.assertIs(cm.exception.evidence.get('beforeTarget'), False)
+      self.assertEqual((ht.outstanding_sessions(self.board), self.bat.kept, ht.RUN_LEFT), ([], [], {}))
+    self.assertIn('{"op": "write", "addr": 0}', (self.work / 'hil.log').read_text())
+
+  def pending_rewrite(self, carried):
+    """A ROM rewrite not proven ended, listed by the provider; its Operation `carried` by the exception or not."""
+    oe = ht.openocd_esp()
+    receipt = {'token': 'r1', 'supervisor': {'pid': 9}, 'lock': str(self.tmp / 'hil_op_r1.lock'),
+               'record': str(self.tmp / 'hil_op_r1.json')}
+
+    def left(op):
+      e = RuntimeError('esptool_session: not proven ended')
+      oe.pending(USJ).add([{'receipt': receipt}])
+      if carried:
+        op.cleanup, op.receipts = 'pending', (receipt,)
+        e.operation = op
+      raise e
+    with self.assertRaisesRegex(ht.CleanupPending, 'ROM rewrite is not proven ended') as cm:
+      self.rom_rewrite(left)
+    op = cm.exception.evidence['operation']
+    self.assertEqual(('romRewrite' in op, 'attempts' in op), (True, carried))
+    self.assertIs(cm.exception.evidence.get('beforeTarget'), False)
+    self.assertEqual([k['survivors'] for k in self.bat.kept], [ht.outstanding_sessions(self.board)])
+    with self.assertRaisesRegex(ht.CleanupPending, 'no session may overlap it'):
+      self.bat.tool.run(ht.preserved_ops(self.board['regions']['preserved']), 'hard-reset')
+
+  def test_a_rom_rewrite_whose_child_is_not_proven_ended_is_cleanup_pending(self):
+    self.pending_rewrite(True)
+
+  def test_a_rom_rewrite_that_raised_with_no_operation_but_left_one_listed_is_cleanup_pending(self):
+    self.pending_rewrite(False)
+
+  def test_a_session_left_pending_after_a_rom_rewrite_keeps_the_rewrite_in_its_evidence(self):
+    oe = ht.openocd_esp()
+
+    def stuck(op):   # setUp's patches restore both
+      os.environ['FAKE_IGNORE_SHUTDOWN'], oe.CLEANUP_TIMEOUT = '1', 0.7
+    with self.assertRaisesRegex(ht.CleanupPending, 'openocd_esp session is not ended') as cm:
+      self.rom_rewrite(stuck)
+    self.assertEqual((cm.exception.evidence['operation']['cleanup'], self.servers()), ('pending', 2))
+    self.assertIn('romRewrite', cm.exception.evidence['operation'])
+    self.assertIs(cm.exception.evidence.get('beforeTarget'), False)
+
   def test_the_operations_own_write_ahead_entries_never_refuse_it_or_what_follows(self):
     oe, seen = ht.openocd_esp(), {}
     tracked, write = oe.hil_process.run_tracked, oe.esp_session.write_receipt
@@ -2018,6 +2260,7 @@ class JtagRoute(EspFake):
          mock.patch.dict(os.environ, {'FAKE_IGNORE_SHUTDOWN': '1'}), self.assertRaises(ht.Interrupted) as cm:
       self.install()
     self.assertEqual(cm.exception.operation.cleanup, 'pending')   # the interrupt carries the listed Operation
+    self.assertEqual(getattr(cm.exception, 'evidence', {}).get('operation', {}).get('cleanup'), 'pending')
     left = ht.outstanding_sessions(self.board)
     self.assertEqual(receipts(oe.pending(USJ).read()), [left[0]['receipt']])
     self.assertEqual(([e['evidence'] for e in left], [k['survivors'] for k in self.bat.kept]), (['retained'], [left]))
@@ -3074,6 +3317,7 @@ class BuildLockLifetime(Tmp):
          self.assertRaisesRegex(ht.StepFail, 'children survived SIGKILL') as cm:
       self.flash_with('pass')
     self.assertEqual((cm.exception.evidence['survivors'], self.bat.kept[0]['survivors']), (left, left))
+    self.assertEqual(cm.exception.evidence['operation']['attempts'], [{'kind': 'exited', 'exit': 0}])
     self.addCleanup(lambda: end_child(self.bat.kept[0]['keeper']['pid']))
     with open(ht.cb.build_lock_file(self.root), 'a') as f, self.assertRaises(OSError):
       ht.fcntl.flock(f, ht.fcntl.LOCK_EX | ht.fcntl.LOCK_NB)
@@ -3532,6 +3776,35 @@ class RunBoard(BoardRun):
     self.assertEqual(len(self.failures()), 1)
     self.assertIn('unrecheckable', self.failures()[0]['receipts'][0])
 
+  def test_a_failed_cleanup_keeps_the_restores_flash_evidence_and_its_verdict_names_the_failure(self):
+    op = {'operation': {'attempts': [{'kind': 'exited', 'exit': 0}], 'cleanup': 'done',
+                        'romRewrite': {'session': '/run/dir', 'failure': 'Failed to get flash maps' + '.' * 400}}}
+    left = [{'pid': 99, 'start': 7, 'cmd': ['mcopy']}]
+    row, code, _ = self.run_board(touches, cleanup_error=ht.StepFail('DFU never came up', op))
+    self.assertEqual((code, row['cleanup']['evidence']), (4, op))
+    self.assertIn('DFU never came up', ht.run_report.verdict(code, {'results': [row]}, BOARD)[1])
+    settled = iter([[], left])   # before the restore, then its own children
+    with mock.patch.object(ht, 'settle_children', lambda started=(): next(settled, [])), \
+         mock.patch.object(ht.Battery, 'run', touches), \
+         mock.patch.object(ht.Battery, 'restore', lambda *a: {'pass': True, 'state': 'blinky copied', 'evidence': op}):
+      row, code = ht.run_board(self.args, self.board, self.facts, self.helper, self.tmp)
+    self.assertEqual((code, row['cleanup']['pass'], row['cleanup']['survivors'], row['cleanup']['evidence']),
+                     (4, False, left, op))
+    self.assertIn("'pid': 99", ht.run_report.verdict(code, {'results': [row]}, BOARD)[1])
+
+  def test_a_failed_restore_flash_shows_the_tools_output_in_its_verdict(self):
+    build, restore = self.tmp / 'build', ht.Battery.restore
+    build.mkdir()
+    files = {'hex': build / 'tinyuf2.hex', 'flash': {'root': build, 'sha256': {}}}
+    out = 'Connecting to J-Link ...O.K.\nConnecting to target via SWD\nError while programming flash: Programming failed.\n'
+    with mock.patch.object(ht, 'spawn', lambda *a, **k: (1, out)), mock.patch.object(ht.Battery, 'run', touches), \
+         mock.patch.object(ht.Battery, 'restore', lambda bat, _, version: restore(bat, files, version)):
+      row, code = ht.run_board(self.args, self.board, self.facts, self.helper, self.tmp)
+    self.assertEqual((code, 'operation' in row['cleanup']['evidence']), (4, True))
+    # a fixed path: TMPDIR's length would move the verdict's cut
+    row['lock']['describe'] = f'{BOARD}: lock released, failure logged in /tmp/locks/{BOARD}.cleanup.jsonl'
+    self.assertIn('Programming failed.', ht.run_report.verdict(code, {'results': [row]}, BOARD)[1])
+
   def test_the_restore_reflashes_through_a_build_lock_this_process_kept_once_its_survivor_ended(self):
     root = self.tmp / 'build'
     self.addCleanup(lambda: ([fh.close() for fh, _ in ht.HELD_BUILD], ht.HELD_BUILD.clear()))
@@ -3632,6 +3905,7 @@ class RunBoard(BoardRun):
     row, code, cleaned = self.run_board(cut_short)
     self.assertEqual((code, cleaned, [s['pass'] for s in row['steps']]), (1, [True], [True]))
     self.assertTrue(row['detail'].startswith('copy: Interrupted: interrupted by SIGTERM'), row['detail'])
+    self.assertNotIn('evidence', row)
 
   def test_a_locked_board_is_not_touched(self):
     held = self.helper.acquire_board_lock(BOARD, reason='someone')
@@ -4004,6 +4278,7 @@ class ManualHold(Tmp):
     with mock.patch.object(ht.Battery, 'install', install):
       code, res = self.main('install', '-b', BOARD, '--build-record', 'r.json', '--under-hold', 'recovery 7', str(self.cfg))
     self.assertEqual((code, res['pass'], res['error']), (4, False, 'RuntimeError: the provider broke'))
+    self.assertNotIn('evidence', res)
     self.assertTrue(Path(res['reportPath']).is_file())
     last, = self.helper.open_cleanup_failures(BOARD)
     self.assertEqual((last['command'], last['hold'], last['detail']),
@@ -4211,6 +4486,36 @@ class ManualHold(Tmp):
     self.assertEqual(self.helper.open_cleanup_failures(BOARD), [])
     self.held()
 
+  def test_a_failed_manual_install_or_restore_reports_the_evidence_of_its_flash(self):
+    flashed = {'operation': {'attempts': [{'kind': 'exited', 'exit': 0}], 'cleanup': 'done',
+                             'romRewrite': {'session': 'd', 'failure': 'f'}}}
+
+    def fails(e):
+      def fail(bat, *a):
+        bat.touched = True
+        raise e
+      return fail
+    own = {'info': ['another build']}
+    for what, cmd, stubs, error, want in (
+        ('a failed flash', 'install', {'install': fails(ht.StepFail('no flash', flashed))}, 'no flash', flashed),
+        ('a rewrite not proven ended', 'install', {'install': fails(ht.CleanupPending('pending', flashed))}, 'pending', flashed),
+        ('DFU after a good flash', 'install', {'install': lambda bat, f: dict(flashed),
+                                               'dfu_after_install': fails(ht.StepFail('no DFU', own))}, 'no DFU',
+         {**flashed, **own}),
+        ('a signal after a good flash', 'install', {'install': lambda bat, f: dict(flashed),
+                                                    'dfu_after_install': fails(ht.Interrupted('SIGTERM'))}, 'SIGTERM', flashed),
+        ('a restore', 'restore', {'restore': fails(ht.StepFail('no copy', {**flashed, **own}))}, 'no copy',
+         {**flashed, **own})):
+      with self.subTest(what), contextlib.ExitStack() as patches:
+        for name, stub in stubs.items():
+          patches.enter_context(mock.patch.object(ht.Battery, name, stub))
+        code, res = getattr(self, cmd)()
+        self.assertEqual((code, res['pass'], res['error'], res['results'], res['survivors'], res['failureLogged']),
+                         (4, False, error, [], [], True))
+        self.assertEqual(res['evidence'], want)
+        self.assertEqual(json.loads(Path(res['reportPath']).read_text())['evidence'], want)
+    self.held()
+
   def test_an_agentrc_closure_changed_mid_install_still_reports_and_keeps_the_hold(self):
     def install(bat, files):   # a real child call site, reached with main()'s own battery
       bat.touched = True
@@ -4355,6 +4660,19 @@ JLINK_NO_PROBE = ('J-Link>halt\nJ-Link connection not established yet but requir
 F3_UNPROTECT = ('Active write protection detected.\nDevice will be unsecured now.\nFailed to unlock device.\n'
                 'Can not attach to CPU. Trying connect under reset.\n')
 
+def assert_a_failed_verify_keeps_the_operation(case, bat, files):
+  """The install step of a battery whose first session after a good flash fails: the session's error, the flash's
+  operation beside its evidence."""
+  def fail(*a, **k):
+    raise ht.StepFail('the session failed', {'tail': ['x']})
+  with mock.patch.object(bat.probe, 'run', fail), case.assertRaisesRegex(ht.StepFail, '^the session failed$'):
+    bat.run(files, 'v1')
+  step, = bat.steps
+  case.assertEqual((step['step'], step['pass'], step['evidence'].get('tail'), step['evidence'].get('operation')),
+                   ('install', False, ['x'], {'attempts': [{'kind': 'exited', 'exit': 0}], 'cleanup': 'done'}))
+  case.assertNotIn('verified', step['evidence'])
+
+
 class FakeRig:
   """A probe and a UF2 drive that behave as the battery expects; each test breaks one thing."""
 
@@ -4477,6 +4795,40 @@ class BatteryRun(Tmp):
     self.assertEqual((ev['tail'], ev['beforeTarget'], bat.touched), (['Connecting to J-Link ...FAILED: x'], False, True))
     self.assertEqual(ev['operation']['attempts'], [{'kind': 'timed_out', 'exit': 124}])
 
+  def test_an_interrupted_flash_keeps_the_providers_record_of_it(self):
+    bat, rig = self.battery()
+    raised = ht.Interrupted('SIGTERM')
+    raised.stdout = JLINK_NO_PROBE   # what a cut-short tool printed so far is no proof it never reached the target
+    with mock.patch.object(ht, 'spawn', side_effect=raised), self.assertRaises(ht.Interrupted) as cm:
+      bat.install(self.files)
+    self.assertIs(cm.exception, raised)
+    self.assertEqual((getattr(raised, 'evidence', None), bat.touched), (
+      {'operation': {'attempts': [{'kind': 'interrupted', 'exit': None}], 'cleanup': 'unknown'}, 'beforeTarget': False}, True))
+
+  def test_an_interrupt_after_the_flash_tool_ended_keeps_the_ended_attempt(self):
+    restore_signals(self)
+    self.addCleanup(ht.INTERRUPTS.clear)
+    signal.signal(signal.SIGTERM, ht.on_signal)
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, ht.TERM_SIGNALS)
+    record = ht.provider()._record
+
+    def signalled(*a):   # held by the provider until the attempt is recorded
+      signal.raise_signal(signal.SIGTERM)
+      return record(*a)
+    for out, before in ((JLINK_NO_PROBE, True), (JLINK_CONNECT, False)):
+      with self.subTest(before=before):
+        self.tmp = Path(tempfile.mkdtemp(dir=self.tmp))
+        bat, rig = self.battery()
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, ht.TERM_SIGNALS)
+        with mock.patch.object(ht, 'spawn', lambda *a, **k: (1, out)), \
+             mock.patch.object(ht.provider(), '_record', signalled), self.assertRaises(ht.Interrupted) as cm:
+          bat.install(self.files)
+        self.assertEqual((getattr(cm.exception, 'evidence', None), bat.touched), (
+          {'operation': {'attempts': [{'kind': 'exited', 'exit': 1}], 'cleanup': 'done'}, 'beforeTarget': before}, True))
+
+  def test_a_failed_verify_keeps_the_operation(self):
+    assert_a_failed_verify_keeps_the_operation(self, self.battery()[0], self.files)
+
   def test_a_gapped_hex_is_verified_run_by_run(self):
     bat, rig = self.battery()
     self.files['verify'] = [(0, self.tmp / 'c.bin'), (0x200, self.tmp / 'c.bin')]
@@ -4583,6 +4935,8 @@ class BatteryRun(Tmp):
     with flushing(flush_out(1, 'fsync', 'EIO')), self.assertRaisesRegex(ht.StepFail, 'flushing /dev/sdz failed') as cm:
       bat.restore(files, 'v1')   # a raising restore is a failed cleanup: clean_up keeps the hold
     self.assertEqual((cm.exception.evidence['flush']['errno'], rig.present), ('EIO', False))   # though DFU left
+    for ev in (out['evidence'], cm.exception.evidence):
+      self.assertEqual(ev['operation'], {'attempts': [{'kind': 'exited', 'exit': 0}], 'cleanup': 'done'})
 
   def test_restore_reinstalls_the_record_and_leaves_dfu_after_blinky(self):
     bat, rig = self.battery()
@@ -4977,6 +5331,22 @@ class UpdateRun(BatteryRun):
       bat.run_update(self.files, 'v1')
     self.assertEqual([(x['step'], x['pass']) for x in bat.steps][-2:], [('interrupt', False), ('recover', True)])
     self.assertEqual(bat.at, 'interrupt')
+
+  def test_a_recover_whose_dfu_check_does_not_pass_keeps_its_flash(self):
+    for exc in (ht.StepFail('no DFU', {'own': 1}), ht.Interrupted('SIGTERM')):
+      with self.subTest(type(exc).__name__):
+        self.tmp = Path(tempfile.mkdtemp(dir=self.tmp))
+        bat, rig = self.update_battery()
+        self.interrupt_rig(OVERLAP)
+        with mock.patch.object(bat, 'dfu_after_install', side_effect=[bat.dfu_after_install('v1'), exc]), \
+             self.assertRaises(type(exc)) as cm:
+          bat.run_update(self.files, 'v1')
+        self.assertIs(cm.exception, exc)
+        failed = [(x['step'], x['evidence']) for x in bat.steps if not x['pass']]
+        self.assertEqual(failed, [('recover', exc.evidence)] if isinstance(exc, ht.StepFail) else [])
+        ev = getattr(exc, 'evidence', {})
+        self.assertEqual((ev.get('own'), ev.get('verified'), ev.get('operation')), (
+          1 if failed else None, True, {'attempts': [{'kind': 'exited', 'exit': 0}], 'cleanup': 'done'}))
 
   def test_a_device_the_host_kept_through_the_reset_still_passes(self):
     bat, rig = self.update_battery()
@@ -6206,6 +6576,9 @@ class StlinkBatteryRun(Tmp):
     ev = self.bat.steps[-1]['evidence']
     self.assertTrue(ev['dfuCameUp'] and ev['magicConsumed'] and ev['appIntact'])
 
+  def test_a_failed_verify_keeps_the_operation(self):
+    assert_a_failed_verify_keeps_the_operation(self, self.bat, self.files)
+
   def test_an_install_whose_bin_does_not_read_back_fails(self):
     self.cube.flash[self.bat.f['binBase']] = b'\xff' * 0x5824
     with self.assertRaisesRegex(ht.StepFail, 'does not read back'):
@@ -6765,6 +7138,9 @@ class OpenocdBatteryRun(Tmp):
       p.start()
       self.addCleanup(p.stop)
 
+  def test_a_failed_verify_keeps_the_operation(self):
+    assert_a_failed_verify_keeps_the_operation(self, self.bat, self.files)
+
   def test_every_step_passes_with_each_probe_session_one_script(self):
     self.bat.run(self.files, 'v1')
     self.assertEqual([x['step'] for x in self.bat.steps if x['pass']], list(ht.STEPS['openocd']))
@@ -6986,6 +7362,9 @@ class WchBatteryRun(Tmp):
               mock.patch.object(ht.time, 'monotonic', lambda: clock[0] + 1e-3)):
       p.start()
       self.addCleanup(p.stop)
+
+  def test_a_failed_verify_keeps_the_operation(self):
+    assert_a_failed_verify_keeps_the_operation(self, self.bat, self.files)
 
   def test_every_step_passes_on_rv32_evidence_and_a_reset_run(self):
     self.bat.run(self.files, 'v1')

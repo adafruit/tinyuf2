@@ -128,7 +128,7 @@ FLASH_SCRIPT = 'tinyuf2.jlink'   # the J-Link flash target's own command file: t
 # sector board_flash.c erases and programs is its _flash_cache's size (flashCache); every other port's is a self_update app
 UPDATE_PORTS = {'mimxrt10xx'}
 CI_DONE_WAIT = 5   # s for hil_ci.py's `.done` once its battery's lock is free (run_task)
-# the interrupt's raw write (SKILL.md Update, step 5): its alternating passes, its byte offset on the drive (TinyUF2
+# the interrupt's raw write (update.md, interrupt): its alternating passes, its byte offset on the drive (TinyUF2
 # takes a UF2 block anywhere: src/ghostfat.c uf2_write_block) and the child's bound in s
 INTERRUPT_PASSES, INTERRUPT_OFFSET, INTERRUPT_TIMEOUT = 25, 0x100000, 120
 CONFINED_FILES = ('/etc/ld.so.cache', '/etc/mtools.conf', '/etc/localtime')   # what mcopy reads beside /usr
@@ -162,6 +162,18 @@ class StepFail(Exception):
   def __init__(self, msg, evidence=None):
     super().__init__(msg)
     self.evidence = evidence or {}
+
+
+@contextlib.contextmanager
+def keeping(ev):
+  """`ev`, what was recorded before the checks inside, kept after the evidence of the one that fails, whose own fields
+  win: hil_run_report.verdict cuts a failed cleanup's text short."""
+  try:
+    yield
+  except (StepFail, Interrupted) as e:   # an Interrupted may have no evidence
+    own = getattr(e, 'evidence', {})
+    e.evidence = {**own, **ev, **own}
+    raise
 
 
 class NotInterrupted(StepFail):
@@ -972,9 +984,10 @@ def text(out, encoding='utf-8'):
 
 def operation_record(op):
   """What the report keeps of a provider operation: each attempt's kind and exit, never their output joined (the
-  transcripts are in hil.log), its cleanup and any outstanding session's receipt."""
+  transcripts are in hil.log), its cleanup, any outstanding session's receipt and the ROM rewrite before its session."""
   return {'attempts': [{'kind': a.kind, 'exit': a.result.returncode} for a in op.attempts], 'cleanup': op.cleanup,
-          **({'receipts': [str(r) for r in op.receipts]} if op.receipts else {})}
+          **({'receipts': [str(r) for r in op.receipts]} if op.receipts else {}),
+          **{k: v for k, v in getattr(op, 'session', {}).items() if k == 'romRewrite'}}
 
 
 def log_operation(log, op, ops):
@@ -989,9 +1002,9 @@ def log_operation(log, op, ops):
 
 
 def before_target(attempts, before):
-  """Every attempt ended before any target connect (before(code, out)); a timed-out one never did, since its output
-  so far does not show how far it got."""
-  return all(not a.timed_out and before(a.result.returncode, text(a.result.stdout)) for a in attempts)
+  """Every attempt ended before any target connect (before(code, out)); a timed-out or interrupted one never did, since
+  its output so far does not show how far it got."""
+  return all(a.kind == 'exited' and before(a.result.returncode, text(a.result.stdout)) for a in attempts)
 
 
 def judged(op, judge, before, what, timeout):
@@ -1159,7 +1172,7 @@ def keep_build(survivors, code=0):
 # ------------------------------------------------------------------ probe
 
 def died_at_probe_connect(code, out, probe):
-  """libjlinkarm's crash at the probe connect (SKILL.md, Limits): SIGSEGV or SIGABRT with this probe's
+  """libjlinkarm's crash at the probe connect (battery.md, Limits): SIGSEGV or SIGABRT with this probe's
   serial as the last J-Link line, before any target connect, so the session changed nothing and may run again.
   Any other death leaves the target's state unknown."""
   lines = [x.strip() for x in out.splitlines() if x.strip() and not re.match(r'(double free|free\(\)|malloc|corrupted )', x)]
@@ -1527,8 +1540,8 @@ def port_dir(cfg):
 
 
 class PortPower:
-  """The roster's usbPower (SKILL.md Hosts/rosters): while DFU is awaited, the hub port's sysfs `disable` is written 1
-  then 0 once the port sat in state "default" for STUCK s of this wait, at most once per GAP s."""
+  """The roster's usbPower (commissioning.md, Roster entry): while DFU is awaited, the hub port's sysfs `disable` is
+  written 1 then 0 once the port sat in state "default" for STUCK s of this wait, at most once per GAP s."""
   STUCK, GAP, OFF, TIMEOUT = 2.0, 10.0, 1, 15
   RESTORED = {True: 'restored', False: 'NOT restored', None: 'not attempted: a cycle child survived'}
   # each write and its read-back in a bounded child: both take the hub's lock and talk to the hub
@@ -2412,22 +2425,31 @@ class Battery:
     session left running. The flash then fails however it went, so nothing follows it while either lives."""
     refuse_pending(self.b)
     started, lock = list(CHILDREN), take_build_lock(flash['root'])
-    flashed = False
+    flashed, ev = False, {}
     try:
       self.check_inputs(flash, 'before the flash')
       was, self.touched = self.touched, True
       self.flash_started = True
       try:
-        ev = judged(op(tool_runner(self.log)), judge, before, what, timeout)
+        done = op(tool_runner(self.log))
+        with keeping({'operation': operation_record(done)}):
+          ev = judged(done, judge, before, what, timeout)
       except StepFail as e:
-        if e.evidence.get('beforeTarget'):
+        ev = e.evidence
+        if ev.get('beforeTarget'):
           self.touched = was
         raise
-      self.check_inputs(flash, 'while flashing', ev)
+      except Interrupted as e:
+        if (cut := getattr(e, 'operation', None)) is not None:   # op's, as the provider recorded it; jtag() set its own
+          e.evidence = {'operation': operation_record(cut), 'beforeTarget': before_target(cut.attempts, before),
+                        **getattr(e, 'evidence', {})}
+        raise
+      with keeping(ev):
+        self.check_inputs(flash, 'while flashing')
       flashed = True
       return ev
     finally:
-      with signals(signal.SIG_BLOCK):
+      with keeping(ev), signals(signal.SIG_BLOCK):   # an interrupt it deferred is raised as it unblocks
         left = settle_children(started) + outstanding_sessions(self.b)
         if left:
           self.kept.append({'buildDir': flash['root'].name, 'survivors': left, 'keeper': keep_build_lock(lock, left)})
@@ -2435,13 +2457,13 @@ class Battery:
           lock.close()
       if left and flashed:
         raise CleanupPending(f'{what}: children survived SIGKILL or a session still runs; the build lock stays with a '
-                             'keeper and the board\'s cleanup fails', {'survivors': left})
+                             'keeper and the board\'s cleanup fails', {**ev, 'survivors': left})
 
   @staticmethod
-  def check_inputs(flash, when, ev=None):
+  def check_inputs(flash, when):
     changed = [rel for rel, digest in flash['sha256'].items() if sha256(flash['root'] / rel) != digest]
     if changed:
-      raise StepFail(f'flash inputs changed {when}: {changed}', ev or {})
+      raise StepFail(f'flash inputs changed {when}: {changed}')
 
   def dfu_after_install(self, version):
     """DFU after an install: on the RT boards J-Link's download erased the bootloader's whole 64 KiB block on the
@@ -2633,14 +2655,20 @@ class Battery:
       self.step('interrupt', lambda: self.interrupt(u))
     except NotInterrupted as e:   # the board is recovered all the same; the run still fails
       missed = e
-    self.step('recover', lambda: dict(self.install(files), dfu=self.dfu_after_install(version)['info']))
+
+    def recover():
+      ev = self.install(files)
+      with keeping(ev):
+        ev['dfu'] = self.dfu_after_install(version)['info']
+      return ev
+    self.step('recover', recover)
     if missed:
       self.at = 'interrupt'
       raise missed
 
   def update_to(self, img):
-    """An updater copied through the drive, observed by the drive naming its version, never by DFU leaving (SKILL.md
-    Update, step 3); the probe then verifies its BIN and resets, and the drive must name it again."""
+    """An updater copied through the drive, observed by the drive naming its version, never by DFU leaving
+    (update.md, update-variant); the probe then verifies its BIN and resets, and the drive must name it again."""
     ev = {'copy': self.copy(img['uf2'], len(img['blocks']), leaves=False)}
     ev['dfu'] = self.await_version(img['version'])
     self.verify_flash([(self.f['binBase'], img['bin'])])
@@ -2670,7 +2698,7 @@ class Battery:
                    last.evidence if last else {})
 
   def interrupt(self, u):
-    """An update interrupted mid-write (SKILL.md Update, step 5): interleaved() written raw by a bounded child, the
+    """An update interrupted mid-write (update.md, interrupt): interleaved() written raw by a bounded child, the
     probe's SYSRESETREQ session started once inflight_writes shows it in flight. `writeInFlight` is their host-side
     overlap, without which the step fails as NotInterrupted; the USB port (UsbWatch) is recorded, never required."""
     dev = block_device(self.usb_path)
@@ -2722,13 +2750,15 @@ class Battery:
   def restore(self, files, version):
     """Cleanup: the record's TinyUF2 installed again and its blinky copied through the drive; the board must
     leave DFU and stay out of it."""
-    self.install(files)
-    ev = {'dfu': self.dfu_after_install(version)['usb'], 'copy': self.copy(files['blinky'], files['blinkyBlocks'])}
-    if 'flush' in ev['copy']:
-      ev['copy']['flush']['detail'] += '; restored image not independently verified'
-    ev.update(self.after_copy())
-    stays_away(lambda: not usb_absent(self.f['vid'], self.f['pid'], self.b['uid']), QUIET_TIME,
-               'the DFU device came back after the blinky copy', ev)
+    ev = self.install(files)
+    with keeping(ev):
+      ev['dfu'] = self.dfu_after_install(version)['usb']
+      ev['copy'] = self.copy(files['blinky'], files['blinkyBlocks'])
+      if 'flush' in ev['copy']:
+        ev['copy']['flush']['detail'] += '; restored image not independently verified'
+      ev.update(self.after_copy())
+      stays_away(lambda: not usb_absent(self.f['vid'], self.f['pid'], self.b['uid']), QUIET_TIME,
+                 'the DFU device came back after the blinky copy', ev)
     return {'pass': True, 'state': 'blinky copied', 'evidence': ev}
 
   def report_fields(self):
@@ -2751,7 +2781,8 @@ class Battery:
     ev = self.flash_target(files['flash'], flash, judge,
                            lambda code, out: stopped_before_target(code, out, self.b['probe']), 'JLinkExe', PROBE_TIMEOUT)
     unlocks = JLINK_CONNECT_UNLOCKS.get(self.b['device'])
-    self.verify_flash(files['verify'], unlocks and unlocks[1])
+    with keeping(ev):
+      self.verify_flash(files['verify'], unlocks and unlocks[1])
     return dict(ev, verified=True)
 
   def readback(self, addr, want):
@@ -2837,7 +2868,8 @@ class StlinkBattery(Battery):
                            lambda code, out: judge_stlink_target(code, out, self.b),
                            lambda code, out: stlink_failure(ANSI.sub('', out))['beforeTarget'], 'STM32_Programmer_CLI',
                            PROBE_TIMEOUT)
-    return self.read_back_install(ev, files, '-halt', '-rst')
+    with keeping(ev):
+      return self.read_back_install(ev, files, '-halt', '-rst')
 
   def sysreset(self):
     """SYSRESETREQ without the CLI's read-back, which the reset would fail (bench: `-nv` writes and exits 0, the host
@@ -2988,7 +3020,8 @@ class OpenocdBattery(Battery):
                              flasher, hexp, timeout=CMSIS_DAP_TIMEOUT, run=run)) or ops[-1],
                            lambda code, out: self.judge_program(code, out, ops[-1].attempts[-1].cmd, hexp),
                            lambda code, out: self.probe.failure(out)['beforeTarget'], 'openocd', CMSIS_DAP_TIMEOUT)
-    return self.read_back_install(ev, files, 'halt', 'reset run')
+    with keeping(ev):
+      return self.read_back_install(ev, files, 'halt', 'reset run')
 
   def judge_program(self, code, out, cmd, hexp):
     return judge_openocd_target(code, out, cmd, hexp, self.probe.failure)
@@ -3213,9 +3246,10 @@ class EspBattery(Battery):
       return ops[-1]
     ev = self.flash_target(fl, flash, lambda code, out: judge_esp_target(ops[-1], code, out, files['segments']),
                            lambda code, out: False, 'esptool', ESP_TIMEOUT)
-    ev.update(esp_verify(self.tool, self.b, files['segments'], self.dir, self.preserved))
-    return {'wrote': ev['wrote'], 'writes': ev['writes'], 'readBack': True, **esptool_evidence(),
-            'operation': ev['operation']}
+    with keeping(ev):
+      ev.update(esptool_evidence())
+      writes = esp_verify(self.tool, self.b, files['segments'], self.dir, self.preserved)['writes']
+    return dict(ev, writes=writes, readBack=True)
 
   def jtag(self, files):
     """The JTAG route under the one board lock, each step only after the previous one's cleanup completed: agentrc's
@@ -3249,23 +3283,34 @@ class EspBattery(Battery):
         op = openocd_esp().flash_openocd_esp(self.b['route'], segments, security=read, workdir=str(self.dir),
                                              timeout=OPENOCD_TIMEOUT, retains_lock=True)
       except BaseException as e:
-        keep_left(self.b, getattr(e, 'operation', None))
-        if isinstance(e, Interrupted) or not isinstance(e, Exception):
-          raise
-        if (op := getattr(e, 'operation', None)) is None:
-          raise StepFail(f'openocd_esp refused the flash before starting: {e}') from None
+        op, rewrite = getattr(e, 'operation', None), getattr(e, 'rom_rewrite', None)
+        record = {**(operation_record(op) if op is not None else {}),
+                  **({'romRewrite': rewrite} if rewrite is not None else {})}
+        with keeping({'operation': record, 'beforeTarget': False} if record else {}):
+          keep_left(self.b, op)
+          if isinstance(e, Interrupted) or not isinstance(e, Exception):
+            raise
+          if rewrite is not None:   # `op`: its esptool child's, which has no session
+            log_operation(self.log, op, [{'op': 'write', 'addr': s['offset']} for s in segments])
+            if (op is not None and op.cleanup != 'done') or outstanding_sessions(self.b):
+              raise CleanupPending(f'the ROM rewrite is not proven ended ({e}): cleanup pending') from None
+            raise StepFail(f'the openocd_esp flash failed ({rewrite["failure"]}), then its ROM rewrite: {e}') from None
+          if op is None:
+            raise StepFail(f'openocd_esp refused the flash before starting: {e}') from None
         error = e   # after the start: a failed session, or a latch the record could not take (the provider holds it)
       keep_left(self.b, op)
       seen.append(op)
-      if op.cleanup != 'done' or outstanding_sessions(self.b):
-        raise CleanupPending(f'the openocd_esp session is not ended ({error or op.session.get("failure")}): cleanup '
-                             f'pending, receipt {op.session.get("receipt")}', {'operation': operation_record(op)})
+      with keeping({'operation': operation_record(op), 'beforeTarget': False}):
+        if op.cleanup != 'done' or outstanding_sessions(self.b):
+          raise CleanupPending(f'the openocd_esp session is not ended ({error or op.session.get("failure")}): cleanup '
+                               f'pending, receipt {op.session.get("receipt")}')
       return op
     ev = self.flash_target(files['flash'], flash, lambda code, out: judge_openocd_esp(seen[-1]), lambda code, out: False,
                            'openocd_esp', OPENOCD_TIMEOUT)
-    ev.update(esp_verify(self.tool, self.b, files['segments'], self.dir, self.preserved))
-    return {'route': 'openocd_esp', 'wrote': ev['wrote'], 'writes': ev['writes'], 'readBack': True,
-            'security': read.security, 'jtag': ev['jtag'], **esptool_evidence(), 'operation': ev['operation']}
+    with keeping(ev):
+      ev.update(esptool_evidence(), route='openocd_esp', security=read.security)
+      writes = esp_verify(self.tool, self.b, files['segments'], self.dir, self.preserved)['writes']
+    return dict(ev, writes=writes, readBack=True)
 
   def read_security(self, ops):
     """The provider's read_security of the route's USJ with `ops` in its session, the runner's esptool: the Operation
@@ -3620,6 +3665,8 @@ def run_task(args, board, facts, helper, workdir, task, row, files, update):
     row['pass'] = True
   except BaseException as e:   # anything after admission still cleans up below
     row['detail'] = f'{bat.at}: {e}' if isinstance(e, StepFail) else f'{bat.at}: {type(e).__name__}: {e}'
+    if not isinstance(e, StepFail) and getattr(e, 'evidence', None):   # an abort has no failing step to carry it
+      row['evidence'] = e.evidence
     code = 1
   row['steps'] = bat.steps
   code = clean_up(row, code, bat, files)
@@ -3685,7 +3732,7 @@ def clean_up(row, code, bat, files):
       restored = bat.restore(files, row['firmware']['version'])
       stuck = settle_children()   # the restore's own children, before the lock is released
       if stuck:
-        raise StepFail('the restore left children that survived SIGKILL')
+        raise StepFail('the restore left children that survived SIGKILL', restored['evidence'])
       row['cleanup'] = restored   # only once settled: a settle that raised leaves no passing cleanup behind
     else:
       row['cleanup'] = {'pass': True, 'state': 'untouched', 'evidence': {}}
@@ -3693,8 +3740,10 @@ def clean_up(row, code, bat, files):
     pending = outstanding_sessions(bat.b)   # kept, never reaped: recovery ends each by its receipt
     stuck += [x for x in settle_children() + pending if x not in stuck]
     row['cleanup'] = {'pass': False, 'state': 'pending' if pending else 'unknown' if bat.touched else 'untouched',
-                      'evidence': getattr(e, 'evidence', {}), 'detail': f'{type(e).__name__}: {e}',
-                      'survivors': stuck, **({'receipts': [s.get('receipt') for s in pending]} if pending else {})}
+                      # before the evidence: hil_run_report.verdict cuts this dict's text short
+                      'detail': f'{type(e).__name__}: {e}', 'survivors': stuck,
+                      **({'receipts': [s.get('receipt') for s in pending]} if pending else {}),
+                      'evidence': getattr(e, 'evidence', {})}
     row['pass'] = False
     return 4
   return code
@@ -3739,7 +3788,7 @@ def manual(args, board, facts, helper, run_dir, result):
 
 def operate(args, board, facts, helper, run_dir, result, files, fw, snapshot, found):
   """manual()'s install or restore, admitted: its exit."""
-  bat, failed, code = None, '', 0
+  bat, failed, code, ev = None, '', 0, {}
   # blocked from here until the process exits, but for the operation: a signal acts only inside it, and its settling,
   # failure log and report come first
   signal.pthread_sigmask(signal.SIG_BLOCK, TERM_SIGNALS)
@@ -3757,6 +3806,8 @@ def operate(args, board, facts, helper, run_dir, result, files, fw, snapshot, fo
   except Exception as e:   # an unexpected error too: reported and logged, the hold kept
     failed = f'{type(e).__name__}: {e}'
     result['error'] = str(e) if isinstance(e, (StepFail, Interrupted)) else failed
+    if ev := {**ev, **getattr(e, 'evidence', {})}:
+      result['evidence'] = ev
     code = 4 if bat is not None and bat.touched else 1   # a failed restore keeps the hold
   except BaseException as e:
     failed = f'{type(e).__name__}: {e}'
