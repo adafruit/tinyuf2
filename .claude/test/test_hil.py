@@ -2368,7 +2368,9 @@ class Images(Tmp):
 
 class Citations(unittest.TestCase):
   CONTRACT = SCRIPT.parent.parent
-  CITE = re.compile(r'\b(SKILL|commissioning|bench-history)\.md(?:[,:]\s+([^,;:)\n]+?)\s*[),;:]| ([A-Z][\w/-]*))')
+  # a sentence-final period ends only a capitalized label: "update.md, before running it." is prose
+  CITE = re.compile(r'\b(SKILL|commissioning|bench-history|battery|harness|recovery|update)\.md'
+                    r'(?:[,:]\s+([A-Z][^,;:)\n]*?(?=\.(?:\s|$))|[^,;:)\n]+?(?=\s*[),;:]))| ([A-Z][\w/-]*))')
 
   def unresolved(self, text):
     """Citations in text whose label is no heading, bold item label or file name of the page they name."""
@@ -2377,14 +2379,20 @@ class Citations(unittest.TestCase):
       page, label = f'{m[1]}.md', (m[2] or m[3]).strip()
       doc = (self.CONTRACT / page).read_text()
       labels = {h.strip() for h in re.findall(r'(?m)^#{2,}\s+(.+)$', doc)}
-      labels |= {b.strip().rstrip(':,') for b in re.findall(r'(?m)^\s*(?:[-*]|\d+\.)\s+\*\*(.+?)\*\*', doc)}
-      if label not in labels and not ('.' in label and label in doc):
+      labels |= {b.strip().rstrip(':,.') for b in re.findall(r'(?m)^\s*(?:[-*]|\d+\.)\s+\*\*(.+?)\*\*', doc)}
+      labels |= set(re.findall(r'[\w-]+(?:\.[\w-]+)+', doc))
+      if label.rstrip('.') not in labels:
         bad.append(f'{page}: {label}')
     return bad
 
   def test_every_citation_of_a_contract_page_names_a_section_it_has(self):
-    self.assertEqual(self.unresolved('(SKILL.md, Commissioning) (SKILL.md, Commissioning: Port power) (SKILL.md Roster)'),
-                     ['SKILL.md: Commissioning', 'SKILL.md: Commissioning', 'SKILL.md: Roster'])
+    self.assertEqual(self.unresolved('(SKILL.md, Commissioning) (SKILL.md, Commissioning: Port power) (SKILL.md Roster) '
+                                     '(battery.md, Hosted) (harness.md, WCH) (recovery.md, Limits) (update.md, Legacy) '
+                                     '(recovery.md, first.) (SKILL.md, pdate.md) SKILL.md, The busy check. Then '
+                                     'recovery.md, Missing heading. Then recovery.md, Missing end.'),
+                     ['SKILL.md: Commissioning', 'SKILL.md: Commissioning', 'SKILL.md: Roster', 'battery.md: Hosted',
+                      'harness.md: WCH', 'recovery.md: Limits', 'update.md: Legacy', 'recovery.md: first.',
+                      'SKILL.md: pdate.md', 'recovery.md: Missing heading', 'recovery.md: Missing end'])
     for f in sorted(self.CONTRACT.rglob('*')):
       if f.suffix in ('.py', '.md'):
         with self.subTest(f.relative_to(self.CONTRACT)):
