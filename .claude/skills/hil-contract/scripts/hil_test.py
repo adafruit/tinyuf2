@@ -166,11 +166,13 @@ class StepFail(Exception):
 
 @contextlib.contextmanager
 def keeping(ev):
-  """`ev`, what was recorded before the checks inside, kept beside the evidence of the one that fails."""
+  """`ev`, what was recorded before the checks inside, kept after the evidence of the one that fails, whose own fields
+  win: hil_run_report.verdict cuts a failed cleanup's text short."""
   try:
     yield
   except (StepFail, Interrupted) as e:   # an Interrupted may have no evidence
-    e.evidence = {**ev, **getattr(e, 'evidence', {})}
+    own = getattr(e, 'evidence', {})
+    e.evidence = {**own, **ev, **own}
     raise
 
 
@@ -1000,9 +1002,9 @@ def log_operation(log, op, ops):
 
 
 def before_target(attempts, before):
-  """Every attempt ended before any target connect (before(code, out)); a timed-out one never did, since its output
-  so far does not show how far it got."""
-  return all(not a.timed_out and before(a.result.returncode, text(a.result.stdout)) for a in attempts)
+  """Every attempt ended before any target connect (before(code, out)); a timed-out or interrupted one never did, since
+  its output so far does not show how far it got."""
+  return all(a.kind == 'exited' and before(a.result.returncode, text(a.result.stdout)) for a in attempts)
 
 
 def judged(op, judge, before, what, timeout):
@@ -2437,6 +2439,11 @@ class Battery:
         if ev.get('beforeTarget'):
           self.touched = was
         raise
+      except Interrupted as e:
+        if (cut := getattr(e, 'operation', None)) is not None:   # op's, as the provider recorded it; jtag() set its own
+          e.evidence = {'operation': operation_record(cut), 'beforeTarget': before_target(cut.attempts, before),
+                        **getattr(e, 'evidence', {})}
+        raise
       with keeping(ev):
         self.check_inputs(flash, 'while flashing')
       flashed = True
@@ -2648,7 +2655,13 @@ class Battery:
       self.step('interrupt', lambda: self.interrupt(u))
     except NotInterrupted as e:   # the board is recovered all the same; the run still fails
       missed = e
-    self.step('recover', lambda: dict(self.install(files), dfu=self.dfu_after_install(version)['info']))
+
+    def recover():
+      ev = self.install(files)
+      with keeping(ev):
+        ev['dfu'] = self.dfu_after_install(version)['info']
+      return ev
+    self.step('recover', recover)
     if missed:
       self.at = 'interrupt'
       raise missed
@@ -3271,21 +3284,19 @@ class EspBattery(Battery):
                                              timeout=OPENOCD_TIMEOUT, retains_lock=True)
       except BaseException as e:
         op, rewrite = getattr(e, 'operation', None), getattr(e, 'rom_rewrite', None)
-        keep_left(self.b, op)
-        record = {'operation': {**(operation_record(op) if op is not None else {}),
-                                **({'romRewrite': rewrite} if rewrite is not None else {})}, 'beforeTarget': False}
-        if isinstance(e, Interrupted) and record['operation']:
-          e.evidence = record
-        if isinstance(e, Interrupted) or not isinstance(e, Exception):
-          raise
-        if rewrite is not None:   # `op`: its esptool child's, which has no session
-          log_operation(self.log, op, [{'op': 'write', 'addr': s['offset']} for s in segments])
-          if (op is not None and op.cleanup != 'done') or outstanding_sessions(self.b):
-            raise CleanupPending(f'the ROM rewrite is not proven ended ({e}): cleanup pending', record) from None
-          raise StepFail(f'the openocd_esp flash failed ({rewrite["failure"]}), then its ROM rewrite: {e}',
-                         record) from None
-        if op is None:
-          raise StepFail(f'openocd_esp refused the flash before starting: {e}') from None
+        record = {**(operation_record(op) if op is not None else {}),
+                  **({'romRewrite': rewrite} if rewrite is not None else {})}
+        with keeping({'operation': record, 'beforeTarget': False} if record else {}):
+          keep_left(self.b, op)
+          if isinstance(e, Interrupted) or not isinstance(e, Exception):
+            raise
+          if rewrite is not None:   # `op`: its esptool child's, which has no session
+            log_operation(self.log, op, [{'op': 'write', 'addr': s['offset']} for s in segments])
+            if (op is not None and op.cleanup != 'done') or outstanding_sessions(self.b):
+              raise CleanupPending(f'the ROM rewrite is not proven ended ({e}): cleanup pending') from None
+            raise StepFail(f'the openocd_esp flash failed ({rewrite["failure"]}), then its ROM rewrite: {e}') from None
+          if op is None:
+            raise StepFail(f'openocd_esp refused the flash before starting: {e}') from None
         error = e   # after the start: a failed session, or a latch the record could not take (the provider holds it)
       keep_left(self.b, op)
       seen.append(op)
