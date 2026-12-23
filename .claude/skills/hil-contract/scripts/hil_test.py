@@ -169,7 +169,7 @@ def keeping(ev):
   """`ev`, what was recorded before the checks inside, kept beside the evidence of the one that fails."""
   try:
     yield
-  except (StepFail, Interrupted) as e:   # an Interrupted has no evidence of its own
+  except (StepFail, Interrupted) as e:   # an Interrupted may have no evidence
     e.evidence = {**ev, **getattr(e, 'evidence', {})}
     raise
 
@@ -2423,22 +2423,26 @@ class Battery:
     session left running. The flash then fails however it went, so nothing follows it while either lives."""
     refuse_pending(self.b)
     started, lock = list(CHILDREN), take_build_lock(flash['root'])
-    flashed = False
+    flashed, ev = False, {}
     try:
       self.check_inputs(flash, 'before the flash')
       was, self.touched = self.touched, True
       self.flash_started = True
       try:
-        ev = judged(op(tool_runner(self.log)), judge, before, what, timeout)
+        done = op(tool_runner(self.log))
+        with keeping({'operation': operation_record(done)}):
+          ev = judged(done, judge, before, what, timeout)
       except StepFail as e:
-        if e.evidence.get('beforeTarget'):
+        ev = e.evidence
+        if ev.get('beforeTarget'):
           self.touched = was
         raise
-      self.check_inputs(flash, 'while flashing', ev)
+      with keeping(ev):
+        self.check_inputs(flash, 'while flashing')
       flashed = True
       return ev
     finally:
-      with signals(signal.SIG_BLOCK):
+      with keeping(ev), signals(signal.SIG_BLOCK):   # an interrupt it deferred is raised as it unblocks
         left = settle_children(started) + outstanding_sessions(self.b)
         if left:
           self.kept.append({'buildDir': flash['root'].name, 'survivors': left, 'keeper': keep_build_lock(lock, left)})
@@ -2449,10 +2453,10 @@ class Battery:
                              'keeper and the board\'s cleanup fails', {**ev, 'survivors': left})
 
   @staticmethod
-  def check_inputs(flash, when, ev=None):
+  def check_inputs(flash, when):
     changed = [rel for rel, digest in flash['sha256'].items() if sha256(flash['root'] / rel) != digest]
     if changed:
-      raise StepFail(f'flash inputs changed {when}: {changed}', ev or {})
+      raise StepFail(f'flash inputs changed {when}: {changed}')
 
   def dfu_after_install(self, version):
     """DFU after an install: on the RT boards J-Link's download erased the bootloader's whole 64 KiB block on the
@@ -2735,7 +2739,8 @@ class Battery:
     leave DFU and stay out of it."""
     ev = self.install(files)
     with keeping(ev):
-      ev.update(dfu=self.dfu_after_install(version)['usb'], copy=self.copy(files['blinky'], files['blinkyBlocks']))
+      ev['dfu'] = self.dfu_after_install(version)['usb']
+      ev['copy'] = self.copy(files['blinky'], files['blinkyBlocks'])
       if 'flush' in ev['copy']:
         ev['copy']['flush']['detail'] += '; restored image not independently verified'
       ev.update(self.after_copy())
@@ -3228,8 +3233,8 @@ class EspBattery(Battery):
       return ops[-1]
     ev = self.flash_target(fl, flash, lambda code, out: judge_esp_target(ops[-1], code, out, files['segments']),
                            lambda code, out: False, 'esptool', ESP_TIMEOUT)
-    ev.update(esptool_evidence())
     with keeping(ev):
+      ev.update(esptool_evidence())
       writes = esp_verify(self.tool, self.b, files['segments'], self.dir, self.preserved)['writes']
     return dict(ev, writes=writes, readBack=True)
 
@@ -3265,14 +3270,16 @@ class EspBattery(Battery):
         op = openocd_esp().flash_openocd_esp(self.b['route'], segments, security=read, workdir=str(self.dir),
                                              timeout=OPENOCD_TIMEOUT, retains_lock=True)
       except BaseException as e:
-        op = getattr(e, 'operation', None)
+        op, rewrite = getattr(e, 'operation', None), getattr(e, 'rom_rewrite', None)
         keep_left(self.b, op)
+        record = {'operation': {**(operation_record(op) if op is not None else {}),
+                                **({'romRewrite': rewrite} if rewrite is not None else {})}, 'beforeTarget': False}
+        if isinstance(e, Interrupted) and record['operation']:
+          e.evidence = record
         if isinstance(e, Interrupted) or not isinstance(e, Exception):
           raise
-        if (rewrite := getattr(e, 'rom_rewrite', None)) is not None:   # `op`: its esptool child's, which has no session
+        if rewrite is not None:   # `op`: its esptool child's, which has no session
           log_operation(self.log, op, [{'op': 'write', 'addr': s['offset']} for s in segments])
-          record = {'operation': {**(operation_record(op) if op is not None else {}), 'romRewrite': rewrite},
-                    'beforeTarget': False}
           if (op is not None and op.cleanup != 'done') or outstanding_sessions(self.b):
             raise CleanupPending(f'the ROM rewrite is not proven ended ({e}): cleanup pending', record) from None
           raise StepFail(f'the openocd_esp flash failed ({rewrite["failure"]}), then its ROM rewrite: {e}',
@@ -3282,15 +3289,15 @@ class EspBattery(Battery):
         error = e   # after the start: a failed session, or a latch the record could not take (the provider holds it)
       keep_left(self.b, op)
       seen.append(op)
-      if op.cleanup != 'done' or outstanding_sessions(self.b):
-        raise CleanupPending(f'the openocd_esp session is not ended ({error or op.session.get("failure")}): cleanup '
-                             f'pending, receipt {op.session.get("receipt")}',
-                             {'operation': operation_record(op), 'beforeTarget': False})
+      with keeping({'operation': operation_record(op), 'beforeTarget': False}):
+        if op.cleanup != 'done' or outstanding_sessions(self.b):
+          raise CleanupPending(f'the openocd_esp session is not ended ({error or op.session.get("failure")}): cleanup '
+                               f'pending, receipt {op.session.get("receipt")}')
       return op
     ev = self.flash_target(files['flash'], flash, lambda code, out: judge_openocd_esp(seen[-1]), lambda code, out: False,
                            'openocd_esp', OPENOCD_TIMEOUT)
-    ev.update(esptool_evidence(), route='openocd_esp', security=read.security)
     with keeping(ev):
+      ev.update(esptool_evidence(), route='openocd_esp', security=read.security)
       writes = esp_verify(self.tool, self.b, files['segments'], self.dir, self.preserved)['writes']
     return dict(ev, writes=writes, readBack=True)
 
@@ -3647,6 +3654,8 @@ def run_task(args, board, facts, helper, workdir, task, row, files, update):
     row['pass'] = True
   except BaseException as e:   # anything after admission still cleans up below
     row['detail'] = f'{bat.at}: {e}' if isinstance(e, StepFail) else f'{bat.at}: {type(e).__name__}: {e}'
+    if not isinstance(e, StepFail) and getattr(e, 'evidence', None):   # an abort has no failing step to carry it
+      row['evidence'] = e.evidence
     code = 1
   row['steps'] = bat.steps
   code = clean_up(row, code, bat, files)

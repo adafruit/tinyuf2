@@ -1202,6 +1202,10 @@ class EspFlash(EspFake):
     self.assertEqual((ev['wrote'], ev['operation']), (['0x0', '0x8000', '0xe000', '0x410000'],
                                                      {'attempts': [{'kind': 'exited', 'exit': 0}], 'cleanup': 'done'}))
     self.assertEqual((ev['esptool'], ev['esptoolPath']), (self.runtime['version'], 'esptool'))
+    with mock.patch.object(ht, 'esptool_evidence', side_effect=ht.Interrupted('SIGTERM')), \
+         self.assertRaises(ht.Interrupted) as cm:
+      self.install()
+    self.assertEqual(getattr(cm.exception, 'evidence', {}).get('operation'), ev['operation'])
 
   def test_flash_args_are_read_under_the_build_lock_from_bytes_that_hash_as_recorded(self):
     fa, files = self.tmp / 'b' / 'flash_args', self.files()
@@ -1220,8 +1224,8 @@ class EspFlash(EspFake):
     fa = self.tmp / 'b' / 'flash_args'
     check = ht.Battery.check_inputs
 
-    def changed(flash, when, ev=None):
-      check(flash, when, ev)
+    def changed(flash, when):
+      check(flash, when)
       if when == 'before the flash':
         fa.write_text(fa.read_text().replace('0x410000', '0x400000'))
     with mock.patch.object(ht.Battery, 'check_inputs', staticmethod(changed)), \
@@ -1964,12 +1968,90 @@ class JtagRoute(EspFake):
           with self.assertRaisesRegex(ht.StepFail, f'^{failing} failed$') as cm:
             self.rom_rewrite(lambda op: None, restore)
           ev = cm.exception.evidence
-          self.assertEqual(ev['own'], failing)
+          self.assertEqual((ev['own'], ev.get('dfu')), (failing, None if failing == 'dfu_after_install' else '1-2'))
         self.assertIn('Failed to get flash maps', ev['operation']['romRewrite']['failure'])
     with mock.patch.multiple(ht.EspBattery, **dict(ok, copy=mock.Mock(side_effect=ht.Interrupted('SIGTERM')))), \
          self.assertRaisesRegex(ht.Interrupted, '^SIGTERM$') as cm:
       self.rom_rewrite(lambda op: None, restore)
     self.assertIn('romRewrite', getattr(cm.exception, 'evidence', {}).get('operation', {}))
+    self.assertEqual(cm.exception.evidence.get('dfu'), '1-2')
+
+  def test_an_interrupt_anywhere_after_the_flash_keeps_its_record(self):
+    def once(real, when=lambda *a: True):   # `real`, interrupted at its first call `when` holds for
+      fired = []
+
+      def call(*a, **k):
+        if when(*a) and not fired:
+          fired.append(1)
+          raise ht.Interrupted('SIGTERM')
+        return real(*a, **k)
+      return call
+
+    @contextlib.contextmanager
+    def deferred(how):   # a signal the masked cleanup deferred, delivered as it unblocks
+      yield
+      raise ht.Interrupted('SIGTERM')
+    outstanding = mock.patch.object(ht, 'outstanding_sessions', once(ht.outstanding_sessions,
+                                                                     lambda *a: self.servers() == servers + 2))
+    failed = mock.patch.object(ht, 'judge_openocd_esp', side_effect=lambda op: (_ for _ in ()).throw(ht.StepFail('failed')))
+    unblocked = mock.patch.object(ht, 'signals', deferred)
+    for what, patches in (
+        ('the sessions left read', (outstanding,)),
+        ('its verdict', (mock.patch.object(ht, 'judge_openocd_esp', once(ht.judge_openocd_esp)),)),
+        ('its inputs hashed again', (mock.patch.object(ht.Battery, 'check_inputs', staticmethod(once(
+          ht.Battery.check_inputs, lambda flash, when, *a: when == 'while flashing'))),)),
+        ('its children settled', (unblocked,)),
+        ("a failed one's children settled", (failed, unblocked)),
+        ('the esptool named', (mock.patch.object(ht, 'esptool_evidence', once(ht.esptool_evidence)),))):
+      servers = self.servers()
+      with self.subTest(what), contextlib.ExitStack() as stack:
+        for p in patches:
+          stack.enter_context(p)
+        with self.assertRaisesRegex(ht.Interrupted, '^SIGTERM$') as cm:
+          self.rom_rewrite(lambda op: None)
+        self.assertIn('romRewrite', getattr(cm.exception, 'evidence', {}).get('operation', {}))
+
+  def test_an_interrupted_rom_rewrite_keeps_what_the_provider_recorded(self):
+    for what, exc, started, kept in (('its child started', ht.Interrupted, True, True),
+                                     ('no child started', ht.Interrupted, False, True),
+                                     ('no Interrupted', KeyboardInterrupt, True, False)):
+      raised = exc('SIGTERM')
+
+      def cut_short(op):
+        if started:
+          raised.operation = op
+        raise raised
+      with self.subTest(what), self.assertRaises(exc) as cm:
+        self.rom_rewrite(cut_short)
+      self.assertIs(cm.exception, raised)
+      op = getattr(raised, 'evidence', {}).get('operation', {})
+      self.assertEqual(('romRewrite' in op, 'attempts' in op), (kept, kept and started))
+
+  def test_a_run_interrupted_after_a_rom_rewrite_publishes_the_rewrite_and_no_failed_step(self):
+    restore_signals(self)
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, ht.TERM_SIGNALS)
+    self.addCleanup(ht.INTERRUPTS.clear)
+    helper = pinned_helper(self, self.tmp / 'locks')
+    out = io.StringIO()
+
+    def run():
+      return ht.main(['run', '-b', S3, '--build-record', 'r.json', '--run-root', str(self.tmp / 'runs'),
+                      str(route_roster(self.tmp))])
+    with contextlib.redirect_stdout(out), \
+         mock.patch.multiple(ht, load_helper=lambda: helper, select_route=lambda *a, **k: self.board,
+                             pin_records=mock.Mock(), board_layout=lambda *a: self.facts, check_pyusb=mock.Mock(),
+                             probe_busy=lambda b: [],
+                             admit_record=lambda *a: (dict(self.files(), appChunks=[], nonceOffset=0), {'version': 'v1'}),
+                             esp_verify=lambda *a: os.kill(os.getpid(), signal.SIGTERM)), \
+         mock.patch.object(ht.EspBattery, 'restore', lambda *a: {'pass': True, 'state': 'blinky copied', 'evidence': {}}):
+      code = self.rom_rewrite(lambda op: None, run)
+    doc = json.loads(Path(json.loads(out.getvalue().splitlines()[-1])['reportPath']).read_text())
+    row, = doc['results']
+    self.assertEqual((code, doc['_hil']['termination'], row['pass'], row['steps'], row['cleanup']['pass']),
+                     (1, 'aborted', False, [], True))
+    self.assertEqual(ht.run_report.verdict(code, doc, S3),
+                     ('blocker', 'aborted: install: Interrupted: interrupted by SIGTERM'))
+    self.assertIn('Failed to get flash maps', row.get('evidence', {}).get('operation', {}).get('romRewrite', {}).get('failure', ''))
 
   def test_a_rom_rewrite_never_read_back_fails_the_install(self):
     def late(op):
@@ -2162,6 +2244,7 @@ class JtagRoute(EspFake):
          mock.patch.dict(os.environ, {'FAKE_IGNORE_SHUTDOWN': '1'}), self.assertRaises(ht.Interrupted) as cm:
       self.install()
     self.assertEqual(cm.exception.operation.cleanup, 'pending')   # the interrupt carries the listed Operation
+    self.assertEqual(getattr(cm.exception, 'evidence', {}).get('operation', {}).get('cleanup'), 'pending')
     left = ht.outstanding_sessions(self.board)
     self.assertEqual(receipts(oe.pending(USJ).read()), [left[0]['receipt']])
     self.assertEqual(([e['evidence'] for e in left], [k['survivors'] for k in self.bat.kept]), (['retained'], [left]))
@@ -3793,6 +3876,7 @@ class RunBoard(BoardRun):
     row, code, cleaned = self.run_board(cut_short)
     self.assertEqual((code, cleaned, [s['pass'] for s in row['steps']]), (1, [True], [True]))
     self.assertTrue(row['detail'].startswith('copy: Interrupted: interrupted by SIGTERM'), row['detail'])
+    self.assertNotIn('evidence', row)
 
   def test_a_locked_board_is_not_touched(self):
     held = self.helper.acquire_board_lock(BOARD, reason='someone')
