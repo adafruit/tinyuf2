@@ -164,6 +164,16 @@ class StepFail(Exception):
     self.evidence = evidence or {}
 
 
+@contextlib.contextmanager
+def keeping(ev):
+  """`ev`, what was recorded before the checks inside, kept beside the evidence of the one that fails."""
+  try:
+    yield
+  except StepFail as e:
+    e.evidence = {**ev, **e.evidence}
+    raise
+
+
 class NotInterrupted(StepFail):
   """The update battery's reset did not overlap its write: the board is still recovered before the run fails."""
 
@@ -2436,7 +2446,7 @@ class Battery:
           lock.close()
       if left and flashed:
         raise CleanupPending(f'{what}: children survived SIGKILL or a session still runs; the build lock stays with a '
-                             'keeper and the board\'s cleanup fails', {'survivors': left})
+                             'keeper and the board\'s cleanup fails', {**ev, 'survivors': left})
 
   @staticmethod
   def check_inputs(flash, when, ev=None):
@@ -2723,13 +2733,14 @@ class Battery:
   def restore(self, files, version):
     """Cleanup: the record's TinyUF2 installed again and its blinky copied through the drive; the board must
     leave DFU and stay out of it."""
-    self.install(files)
-    ev = {'dfu': self.dfu_after_install(version)['usb'], 'copy': self.copy(files['blinky'], files['blinkyBlocks'])}
-    if 'flush' in ev['copy']:
-      ev['copy']['flush']['detail'] += '; restored image not independently verified'
-    ev.update(self.after_copy())
-    stays_away(lambda: not usb_absent(self.f['vid'], self.f['pid'], self.b['uid']), QUIET_TIME,
-               'the DFU device came back after the blinky copy', ev)
+    ev = self.install(files)
+    with keeping(ev):
+      ev.update(dfu=self.dfu_after_install(version)['usb'], copy=self.copy(files['blinky'], files['blinkyBlocks']))
+      if 'flush' in ev['copy']:
+        ev['copy']['flush']['detail'] += '; restored image not independently verified'
+      ev.update(self.after_copy())
+      stays_away(lambda: not usb_absent(self.f['vid'], self.f['pid'], self.b['uid']), QUIET_TIME,
+                 'the DFU device came back after the blinky copy', ev)
     return {'pass': True, 'state': 'blinky copied', 'evidence': ev}
 
   def report_fields(self):
@@ -2752,7 +2763,8 @@ class Battery:
     ev = self.flash_target(files['flash'], flash, judge,
                            lambda code, out: stopped_before_target(code, out, self.b['probe']), 'JLinkExe', PROBE_TIMEOUT)
     unlocks = JLINK_CONNECT_UNLOCKS.get(self.b['device'])
-    self.verify_flash(files['verify'], unlocks and unlocks[1])
+    with keeping(ev):
+      self.verify_flash(files['verify'], unlocks and unlocks[1])
     return dict(ev, verified=True)
 
   def readback(self, addr, want):
@@ -2838,7 +2850,8 @@ class StlinkBattery(Battery):
                            lambda code, out: judge_stlink_target(code, out, self.b),
                            lambda code, out: stlink_failure(ANSI.sub('', out))['beforeTarget'], 'STM32_Programmer_CLI',
                            PROBE_TIMEOUT)
-    return self.read_back_install(ev, files, '-halt', '-rst')
+    with keeping(ev):
+      return self.read_back_install(ev, files, '-halt', '-rst')
 
   def sysreset(self):
     """SYSRESETREQ without the CLI's read-back, which the reset would fail (bench: `-nv` writes and exits 0, the host
@@ -2989,7 +3002,8 @@ class OpenocdBattery(Battery):
                              flasher, hexp, timeout=CMSIS_DAP_TIMEOUT, run=run)) or ops[-1],
                            lambda code, out: self.judge_program(code, out, ops[-1].attempts[-1].cmd, hexp),
                            lambda code, out: self.probe.failure(out)['beforeTarget'], 'openocd', CMSIS_DAP_TIMEOUT)
-    return self.read_back_install(ev, files, 'halt', 'reset run')
+    with keeping(ev):
+      return self.read_back_install(ev, files, 'halt', 'reset run')
 
   def judge_program(self, code, out, cmd, hexp):
     return judge_openocd_target(code, out, cmd, hexp, self.probe.failure)
@@ -3214,9 +3228,10 @@ class EspBattery(Battery):
       return ops[-1]
     ev = self.flash_target(fl, flash, lambda code, out: judge_esp_target(ops[-1], code, out, files['segments']),
                            lambda code, out: False, 'esptool', ESP_TIMEOUT)
-    ev.update(esp_verify(self.tool, self.b, files['segments'], self.dir, self.preserved))
-    return {'wrote': ev['wrote'], 'writes': ev['writes'], 'readBack': True, **esptool_evidence(),
-            'operation': ev['operation']}
+    ev.update(esptool_evidence())
+    with keeping(ev):
+      writes = esp_verify(self.tool, self.b, files['segments'], self.dir, self.preserved)['writes']
+    return dict(ev, writes=writes, readBack=True)
 
   def jtag(self, files):
     """The JTAG route under the one board lock, each step only after the previous one's cleanup completed: agentrc's
@@ -3272,9 +3287,10 @@ class EspBattery(Battery):
       return op
     ev = self.flash_target(files['flash'], flash, lambda code, out: judge_openocd_esp(seen[-1]), lambda code, out: False,
                            'openocd_esp', OPENOCD_TIMEOUT)
-    ev.update(esp_verify(self.tool, self.b, files['segments'], self.dir, self.preserved))
-    return {'route': 'openocd_esp', 'wrote': ev['wrote'], 'writes': ev['writes'], 'readBack': True,
-            'security': read.security, 'jtag': ev['jtag'], **esptool_evidence(), 'operation': ev['operation']}
+    ev.update(esptool_evidence(), route='openocd_esp', security=read.security)
+    with keeping(ev):
+      writes = esp_verify(self.tool, self.b, files['segments'], self.dir, self.preserved)['writes']
+    return dict(ev, writes=writes, readBack=True)
 
   def read_security(self, ops):
     """The provider's read_security of the route's USJ with `ops` in its session, the runner's esptool: the Operation
@@ -3694,7 +3710,7 @@ def clean_up(row, code, bat, files):
       restored = bat.restore(files, row['firmware']['version'])
       stuck = settle_children()   # the restore's own children, before the lock is released
       if stuck:
-        raise StepFail('the restore left children that survived SIGKILL')
+        raise StepFail('the restore left children that survived SIGKILL', restored['evidence'])
       row['cleanup'] = restored   # only once settled: a settle that raised leaves no passing cleanup behind
     else:
       row['cleanup'] = {'pass': True, 'state': 'untouched', 'evidence': {}}
@@ -3702,7 +3718,8 @@ def clean_up(row, code, bat, files):
     pending = outstanding_sessions(bat.b)   # kept, never reaped: recovery ends each by its receipt
     stuck += [x for x in settle_children() + pending if x not in stuck]
     row['cleanup'] = {'pass': False, 'state': 'pending' if pending else 'unknown' if bat.touched else 'untouched',
-                      'evidence': getattr(e, 'evidence', {}), 'detail': f'{type(e).__name__}: {e}',
+                      # before the evidence: hil_run_report.verdict cuts this dict's text short
+                      'detail': f'{type(e).__name__}: {e}', 'evidence': getattr(e, 'evidence', {}),
                       'survivors': stuck, **({'receipts': [s.get('receipt') for s in pending]} if pending else {})}
     row['pass'] = False
     return 4
@@ -3748,7 +3765,7 @@ def manual(args, board, facts, helper, run_dir, result):
 
 def operate(args, board, facts, helper, run_dir, result, files, fw, snapshot, found):
   """manual()'s install or restore, admitted: its exit."""
-  bat, failed, code = None, '', 0
+  bat, failed, code, ev = None, '', 0, {}
   # blocked from here until the process exits, but for the operation: a signal acts only inside it, and its settling,
   # failure log and report come first
   signal.pthread_sigmask(signal.SIG_BLOCK, TERM_SIGNALS)
@@ -3766,6 +3783,8 @@ def operate(args, board, facts, helper, run_dir, result, files, fw, snapshot, fo
   except Exception as e:   # an unexpected error too: reported and logged, the hold kept
     failed = f'{type(e).__name__}: {e}'
     result['error'] = str(e) if isinstance(e, (StepFail, Interrupted)) else failed
+    if ev := {**ev, **getattr(e, 'evidence', {})}:
+      result['evidence'] = ev
     code = 4 if bat is not None and bat.touched else 1   # a failed restore keeps the hold
   except BaseException as e:
     failed = f'{type(e).__name__}: {e}'
