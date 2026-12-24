@@ -18,7 +18,7 @@ void indicator_set(uint32_t state) {
   last_indicator = state;
 }
 
-void board_dfu_complete(void) {
+void dfu_complete_later(void) {
   // These tests only invoke completion after a failed update.
   fprintf(stderr, "FAIL: MSC attempted to boot after a flash failure\n\r");
   abort();
