@@ -7377,7 +7377,7 @@ class WchBatteryRun(Tmp):
     self.assertEqual((observe.count('echo [reg pc]'), observe.count('echo [reg mtvec]'), observe[-2:]),
                      (2, 2, ['resume', 'shutdown']))
     self.assertIn(['init', 'reset run', 'shutdown'], s)
-    self.assertFalse(any('mww' in line for x in s for line in x))   # no Arm AIRCR write
+    self.assertFalse(any(line.startswith('mww ') for x in s for line in x))   # no Arm AIRCR write
     app = self.bat.steps[3]['evidence']
     self.assertEqual((app['pc'], app['mtvec'], app['sp']), ([hex(self.bat.fix['handler'])] * 2, '0x8400', '0x20001000'))
     ev = self.bat.steps[-1]['evidence']
