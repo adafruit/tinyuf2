@@ -137,9 +137,19 @@ void board_flash_flush(void)
     TU_LOG1("Erase and Write at address = 0x%08lX\r\n",_flash_page_addr);
     FLASH_Erase(&_flash_config, _flash_page_addr, FLASH_PAGE_SIZE, kFLASH_ApiEraseKey);
     FLASH_Program(&_flash_config, _flash_page_addr, _flash_cache, FLASH_PAGE_SIZE);
+    if (!flash_page_matches_cache()) {
+      TU_LOG1("Failed to write flash\r\n");
+      return;
+    }
   }
 
   _flash_page_addr = NO_CACHE;
+}
+
+// A failed flush keeps its page pending, so the next flush retries it
+bool board_flash_ok(void)
+{
+  return _flash_page_addr == NO_CACHE;
 }
 
 bool board_flash_write(uint32_t addr, void const* data, uint32_t len)
@@ -148,6 +158,9 @@ bool board_flash_write(uint32_t addr, void const* data, uint32_t len)
 
   if (newAddr != _flash_page_addr) {
     board_flash_flush();
+    if (!board_flash_ok()) {
+      return false;
+    }
     _flash_page_addr = newAddr;
     // per word: a failed read leaves the cache holding the previous page's bytes
     for (uint32_t offset = 0; offset < FLASH_PAGE_SIZE; offset += FLASH_WORD_SIZE) {
