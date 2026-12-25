@@ -2693,7 +2693,7 @@ class Battery:
         if time.monotonic() <= end:
           return info
         break
-      time.sleep(min(1, max(0, end - time.monotonic())))
+      time.sleep(min(0.2, max(0, end - time.monotonic())))
     raise StepFail(f'the drive did not name {version} within {bound}s' + (f': {last}' if last else ''),
                    last.evidence if last else {})
 
