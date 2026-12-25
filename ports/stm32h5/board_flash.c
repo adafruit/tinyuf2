@@ -158,7 +158,9 @@ bool board_flash_write(uint32_t addr, void const* data, uint32_t len) {
 
 void board_flash_erase_app(void) {
   // erase 1st sector of app region is enough to invalid the app
+  HAL_FLASH_Unlock();
   flash_erase(BOARD_FLASH_APP_START);
+  HAL_FLASH_Lock();
 }
 
 bool board_flash_protect_bootloader(bool protect) {
