@@ -1539,9 +1539,22 @@ def port_dir(cfg):
   return Path('/sys/bus/usb/devices') / hub / f'{hub}:1.0' / f'{hub}-port{cfg["port"]}'
 
 
+def port_writers(disable):
+  """The live processes naming a hub port's `disable` as an argument: a cycle's children, of whatever run, that
+  outlived SIGKILL and may still write it."""
+  found = []
+  for d in Path('/proc').iterdir():
+    if d.name.isdigit():
+      with contextlib.suppress(FileNotFoundError, ProcessLookupError):   # gone meanwhile
+        if str(disable).encode() in (d / 'cmdline').read_bytes().split(b'\0'):
+          found.append(int(d.name))
+  return found
+
+
 class PortPower:
   """The roster's usbPower (commissioning.md, Roster entry): while DFU is awaited, the hub port's sysfs `disable` is
-  written 1 then 0 once the port sat in state "default" for STUCK s of this wait, at most once per GAP s."""
+  written 1 then 0 once the port sat in state "default" for STUCK s of this wait, at most once per GAP s. A port that
+  sat "not attached" as long is read once per wait, and powered on when its `disable` reads 1."""
   STUCK, GAP, OFF, TIMEOUT = 2.0, 10.0, 1, 15
   RESTORED = {True: 'restored', False: 'NOT restored', None: 'not attempted: a cycle child survived'}
   # each write and its read-back in a bounded child: both take the hub's lock and talk to the hub
@@ -1549,10 +1562,11 @@ class PortPower:
 
   def __init__(self, cfg, log):
     self.cfg, self.log, self.since, self.last, self.cycles = cfg, log, None, None, []
+    self.checked = False
 
   def start(self):
     """A new wait: what the port did between waits was not observed."""
-    self.since = None
+    self.since, self.checked = None, False
 
   def poll(self):
     if not self.cfg:
@@ -1563,13 +1577,22 @@ class PortPower:
     except OSError as e:
       raise StepFail(f'cannot read {port / "state"}: {e}')
     now = time.monotonic()
-    if state != 'default':
+    if state not in ('default', 'not attached'):
       self.since = None
-    elif self.since is None:
-      self.since = now
-    if self.since is None or now - self.since < self.STUCK or self.last is not None and now - self.last < self.GAP:
+    elif self.since is None or self.since[0] != state:
+      self.since = state, now
+    seen = self.checked if state == 'not attached' else self.last is not None and now - self.last < self.GAP
+    if self.since is None or now - self.since[1] < self.STUCK or seen:
       return
-    self.since, disable, done = None, port / 'disable', False
+    disable = port / 'disable'
+    if writers := port_writers(disable):
+      raise StepFail(f'{port} is not powered on or cycled: process {", ".join(map(str, writers))} may still write its '
+                     'disable (SKILL.md Recovery)')
+    if state == 'not attached':
+      self.checked = True
+      self.power_on(port, disable)
+      return
+    self.since, done = None, False
     try:
       off = self.set(disable, '1')
       if off:
@@ -1585,6 +1608,19 @@ class PortPower:
     if not done:
       raise StepFail(f'could not power-cycle {port}', {'off': off, 'on': on, 'restored': restored})
     self.cycles.append(port.name)
+
+  def power_on(self, port, disable):
+    """Power on a port whose `disable` reads 1, whoever wrote it."""
+    code, out = spawn(['cat', disable], self.log, self.TIMEOUT)
+    if code:
+      raise StepFail(f'cannot read {disable}: {out.strip()}')
+    if out.strip() != '1':
+      return
+    done = self.set(disable, '0')
+    with open(self.log, 'a') as f:
+      f.write(f'# {port} was off; power-on {self.RESTORED[done]}\n')
+    if not done:
+      raise StepFail(f'could not power on {port}, which was off')
 
   def restore(self, disable):
     """Power on after a failed cycle: True or False as the write and read-back went, None when a cycle child an
