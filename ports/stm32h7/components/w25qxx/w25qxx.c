@@ -74,9 +74,13 @@ uint8_t W25Qx_WriteEnable(void)
   /*Select the FLASH: Chip Select low */
   SPI_FLASH_EN();
   /* Send the read ID command */
-  W25Qx_SPI_Transmit(cmd, 1, W25QXXXX_TIMEOUT_VALUE);
+  uint32_t const err = W25Qx_SPI_Transmit(cmd, 1, W25QXXXX_TIMEOUT_VALUE);
   /*Deselect the FLASH: Chip Select high */
   SPI_FLASH_DIS();
+  if (err != 0U)
+  {
+    return W25Qx_ERROR;
+  }
 
   /* Wait the end of Flash writing */
   while(W25Qx_GetStatus() == W25Qx_BUSY)
@@ -219,7 +223,10 @@ uint8_t W25Qx_WriteNoCheck(uint8_t* pData, uint32_t WriteAddr, uint32_t Size)
     cmd[3] = (uint8_t)(current_addr);
 
     /* Enable write operations */
-    W25Qx_WriteEnable();
+    if (W25Qx_WriteEnable() != W25Qx_OK)
+    {
+      return W25Qx_ERROR;
+    }
 
     SPI_FLASH_EN();
     /* Send the command */
@@ -340,14 +347,21 @@ uint8_t W25Qx_Erase_Block(uint32_t Address)
   cmd[3] = (uint8_t)(Address);
 
   /* Enable write operations */
-  W25Qx_WriteEnable();
+  if (W25Qx_WriteEnable() != W25Qx_OK)
+  {
+    return W25Qx_ERROR;
+  }
 
   /*Select the FLASH: Chip Select low */
   SPI_FLASH_EN();
   /* Send the read ID command */
-  W25Qx_SPI_Transmit(cmd, 4, W25QXXXX_TIMEOUT_VALUE);
+  uint32_t const err = W25Qx_SPI_Transmit(cmd, 4, W25QXXXX_TIMEOUT_VALUE);
   /*Deselect the FLASH: Chip Select high */
   SPI_FLASH_DIS();
+  if (err != 0U)
+  {
+    return W25Qx_ERROR;
+  }
 
   /* Wait the end of Flash writing */
   while(W25Qx_GetStatus() == W25Qx_BUSY)

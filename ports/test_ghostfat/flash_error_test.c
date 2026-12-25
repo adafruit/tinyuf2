@@ -23,13 +23,17 @@ static bool     fail_program;  // the program reports an error and writes nothin
 static bool     drop_program;  // the program writes nothing but reports success
 static unsigned program_count; // programs the model accepted
 
+static uint32_t writable_start = APP_START; // lowest address the port may erase or program
+static uint32_t bad_addr;                   // a program at this address reports an error and writes nothing,
+static unsigned bad_count;                  // this many times
+
 static inline int model_read(uint32_t addr, void *buffer, uint32_t len) {
   memcpy(buffer, (const void *)(uintptr_t)addr, len);
   return 0;
 }
 
 static int model_erase(uint32_t addr, uint32_t len) {
-  assert(addr >= APP_START && addr + len <= FLASH_START + FLASH_SIZE);
+  assert(addr >= writable_start && addr + len <= FLASH_START + FLASH_SIZE);
   if (fail_erase) {
     return 1;
   }
@@ -40,7 +44,7 @@ static int model_erase(uint32_t addr, uint32_t len) {
 /** `once`: programming a location that is not erased is skipped and reported as an error. */
 static int model_program(uint32_t addr, const void *data, uint32_t len, bool once) {
   uint8_t *dst = (uint8_t *)(uintptr_t)addr;
-  assert(addr >= APP_START && addr + len <= FLASH_START + FLASH_SIZE);
+  assert(addr >= writable_start && addr + len <= FLASH_START + FLASH_SIZE);
   for (uint32_t i = 0; once && i < len; i++) {
     if (dst[i] != 0xff) {
       return 1;
@@ -48,6 +52,10 @@ static int model_program(uint32_t addr, const void *data, uint32_t len, bool onc
   }
   if (fail_program || drop_program) {
     return fail_program;
+  }
+  if (addr == bad_addr && bad_count != 0) {
+    bad_count--;
+    return 1;
   }
   for (uint32_t i = 0; i < len; i++) {
     dst[i] &= ((const uint8_t *)data)[i];
@@ -124,8 +132,11 @@ void board_timer_handler(void) {
 #elif defined(TEST_MIMXRT10XX)
   #define CACHE_PAGE_SIZE                              4096u
 typedef int status_t;
+  // The bootloader image the port installs starts with its flash config, here it is all of it
+  #define IMAGE_SIZE                                   (3 * CACHE_PAGE_SIZE)
 typedef struct {
   uint32_t tag;
+  uint8_t  image[IMAGE_SIZE - 4];
 } flexspi_nor_config_t;
 typedef struct {
   uintptr_t word[8];
@@ -133,9 +144,11 @@ typedef struct {
 typedef struct {
   uintptr_t word[4];
 } BOOT_DATA_T;
-const flexspi_nor_config_t flash_nor_config = {0};
+const flexspi_nor_config_t flash_nor_config = {.image = {[4096] = 0x11, [IMAGE_SIZE - 5] = 0x22}};
 static uint32_t            _fcfb_origin[1024] __attribute__((aligned(4096)));
-static uint32_t            _ivt_origin[1], _board_boot_length[1];
+static uint32_t            _ivt_origin[1];
+  // a linker symbol: its address is the value
+  #define _board_boot_length                           (*(uint8_t *)IMAGE_SIZE)
 static struct {
   uint32_t SBMR2;
 } src_regs;
@@ -296,6 +309,20 @@ static bool write_block(uint32_t addr) {
   return !board_flash_ok || board_flash_ok();
 }
 
+#if defined(TEST_MIMXRT10XX)
+/** Start on blank flash, where the port installs the bootloader and its second sector fails `failures` times. */
+static bool install(unsigned failures) {
+  reset_flash(0xff);
+  writable_start = FLASH_START;
+  bad_addr       = FLASH_START + CACHE_PAGE_SIZE;
+  bad_count      = failures;
+  board_flash_init();
+  bad_count     = 0;
+  program_count = 0;
+  return memcmp(FLASH_PTR, &flash_nor_config, IMAGE_SIZE) == 0;
+}
+#endif
+
 int main(void) {
   const int flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE;
   assert(mmap(FLASH_PTR, FLASH_SIZE, PROT_READ | PROT_WRITE, flags, -1, 0) == FLASH_PTR);
@@ -323,6 +350,15 @@ int main(void) {
   fail_program = false;
   board_flash_flush();
   assert(board_flash_ok() && memcmp(FLASH_PTR + 0x10000, PAYLOAD, 256) == 0);
+
+  #if defined(TEST_MIMXRT10XX)
+  // The bootloader's install recovers from a passing failure.
+  assert(install(1) && write_block(APP_START));
+
+  // Without a complete bootloader no application is accepted, also after the flash recovers.
+  assert(!install(UINT32_MAX));
+  assert(!write_block(APP_START) && !write_block(APP_START + CACHE_PAGE_SIZE) && program_count == 0);
+  #endif
 #else
   reset_flash(0xff);
   drop_program = true;

@@ -91,9 +91,11 @@ static flexspi_nor_config_t       flash_cfg; // local copy since ROM API may mod
 #define SECTOR_SIZE              (4 * 1024)
 #define FLASH_CACHE_INVALID_ADDR 0xffffffff
 #define FLASH_PAGE_SIZE          256
+#define INSTALL_ATTEMPTS         3
 
 static uint32_t _flash_page_addr = FLASH_CACHE_INVALID_ADDR;
 static uint8_t  _flash_cache[SECTOR_SIZE] __attribute__((aligned(4)));
+static bool     _install_failed; // flash holds an incomplete TinyUF2: refuse writes until reset
 
 //--------------------------------------------------------------------+
 //
@@ -157,7 +159,14 @@ void board_flash_init(void) {
 
   TUF2_LOG1("Boot Mode = %lu, fcfb_valid = %u\r\n", boot_mode, fcfb_valid);
   if (boot_mode == 1 || !fcfb_valid) {
-    write_tinyuf2_to_flash();
+    // Each attempt starts over; sectors that already match are not rewritten
+    for (int i = 0; i < INSTALL_ATTEMPTS; i++) {
+      if (write_tinyuf2_to_flash()) {
+        return;
+      }
+    }
+    TUF2_LOG1("TinyUF2 installation failed!\r\n");
+    _install_failed = true;
   }
 }
 
@@ -224,6 +233,10 @@ bool board_flash_ok(void) {
 }
 
 bool board_flash_write(uint32_t addr, const void *src, uint32_t len) {
+  if (_install_failed) {
+    return false;
+  }
+
   const uint32_t page_addr = addr & ~(SECTOR_SIZE - 1);
 
   if (page_addr != _flash_page_addr) {
