@@ -217,20 +217,30 @@ void board_flash_flush(void) {
 }
 
 bool board_flash_write(uint32_t addr, const void *src, uint32_t len) {
-  const uint32_t page_addr = addr & ~(SECTOR_SIZE - 1);
+  const uint8_t *data = (const uint8_t *)src;
 
-  if (page_addr != _flash_page_addr) {
-    // Write out anything in cache before overwriting it.
-    board_flash_flush();
+  while (len > 0) {
+    const uint32_t page_addr = addr & ~(SECTOR_SIZE - 1);
+    const uint32_t offset    = addr - page_addr;
+    const uint32_t count     = TUF2_MIN(len, SECTOR_SIZE - offset);
 
-    _flash_page_addr = page_addr;
+    if (page_addr != _flash_page_addr) {
+      // Write out anything in cache before overwriting it.
+      board_flash_flush();
 
-    // Copy the current contents of the entire page into the cache.
-    memcpy(_flash_cache, (void *)page_addr, SECTOR_SIZE);
+      _flash_page_addr = page_addr;
+
+      // Copy the current contents of the entire page into the cache.
+      memcpy(_flash_cache, (void *)page_addr, SECTOR_SIZE);
+    }
+
+    // Overwrite part or all of the page cache with the src data.
+    memcpy(_flash_cache + offset, data, count);
+
+    addr += count;
+    data += count;
+    len -= count;
   }
-
-  // Overwrite part or all of the page cache with the src data.
-  memcpy(_flash_cache + (addr & (SECTOR_SIZE - 1)), src, len);
 
   return true;
 }

@@ -122,19 +122,29 @@ void board_flash_flush(void)
 
 
 bool board_flash_write(uint32_t addr, void const* data, uint32_t len) {
-  uint32_t newAddr = addr & ~(FLASH_PAGE_SIZE - 1);
+  const uint8_t *src = (const uint8_t *)data;
   // int32_t result;
 
-  if (newAddr != bf_flash_page_addr) {
-    board_flash_flush();
-    bf_flash_page_addr = newAddr;
-    board_flash_read(newAddr, bf_flash_cache, FLASH_PAGE_SIZE);
-    // result = FLASH_Read(&_flash_config, newAddr, _flash_cache, FLASH_PAGE_SIZE);
-    // if (result != kStatus_Success) {
-    //   TU_LOG1("Flash read error at address = 0x%08lX\r\n", _flash_page_addr);
-    // }
+  while (len > 0) {
+    const uint32_t newAddr = addr & ~(FLASH_PAGE_SIZE - 1);
+    const uint32_t offset  = addr - newAddr;
+    const uint32_t count   = TUF2_MIN(len, FLASH_PAGE_SIZE - offset);
+
+    if (newAddr != bf_flash_page_addr) {
+      board_flash_flush();
+      bf_flash_page_addr = newAddr;
+      board_flash_read(newAddr, bf_flash_cache, FLASH_PAGE_SIZE);
+      // result = FLASH_Read(&_flash_config, newAddr, _flash_cache, FLASH_PAGE_SIZE);
+      // if (result != kStatus_Success) {
+      //   TU_LOG1("Flash read error at address = 0x%08lX\r\n", _flash_page_addr);
+      // }
+    }
+    memcpy(bf_flash_cache + offset, src, count);
+
+    addr += count;
+    src += count;
+    len -= count;
   }
-  memcpy(bf_flash_cache + (addr & (FLASH_PAGE_SIZE - 1)), data, len);
 
   return true;
 }

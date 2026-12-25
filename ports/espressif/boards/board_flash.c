@@ -83,16 +83,26 @@ void board_flash_flush(void) {
 }
 
 bool board_flash_write(uint32_t addr, void const* data, uint32_t len) {
-  uint32_t new_addr = addr & ~(FLASH_CACHE_SIZE - 1);
+  const uint8_t *src = (const uint8_t *)data;
 
-  if (new_addr != _fl_addr) {
-    board_flash_flush();
+  while (len > 0) {
+    const uint32_t new_addr = addr & ~(FLASH_CACHE_SIZE - 1);
+    const uint32_t offset   = addr - new_addr;
+    const uint32_t count    = TUF2_MIN(len, FLASH_CACHE_SIZE - offset);
 
-    _fl_addr = new_addr;
-    board_flash_read(new_addr, _fl_buf, FLASH_CACHE_SIZE);
+    if (new_addr != _fl_addr) {
+      board_flash_flush();
+
+      _fl_addr = new_addr;
+      board_flash_read(new_addr, _fl_buf, FLASH_CACHE_SIZE);
+    }
+
+    memcpy(_fl_buf + offset, src, count);
+
+    addr += count;
+    src += count;
+    len -= count;
   }
-
-  memcpy(_fl_buf + (addr & (FLASH_CACHE_SIZE - 1)), data, len);
 
   return true;
 }

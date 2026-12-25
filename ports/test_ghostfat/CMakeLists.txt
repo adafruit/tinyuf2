@@ -52,9 +52,32 @@ add_custom_target(mk-knowngood
 add_executable(ch32v4x7_flash_test ch32v4x7_flash_test.c)
 target_include_directories(ch32v4x7_flash_test PRIVATE ${TOP}/src)
 
+# flash_cache_test.c declares what each port's source needs from its SDK, so the SDK headers can be empty
+foreach(header boards.h esp_log.h esp_system.h esp_partition.h esp_ota_ops.h tusb.h clock_config.h
+    fsl_device_registers.h fsl_romapi.h fsl_flash.h
+    fsl_rtc.h fsl_iap.h fsl_iap_ffr.h fsl_gpio.h fsl_usart.h fsl_power.h fsl_iocon.h)
+  file(WRITE ${CMAKE_BINARY_DIR}/empty_sdk/${header} "")
+endforeach()
+
+macro(add_flash_cache_test port page_size source)
+  set(target flash_cache_test_${port})
+  string(TOUPPER ${port} port_upper)
+  add_executable(${target} flash_cache_test.c)
+  target_include_directories(${target} PRIVATE ${CMAKE_BINARY_DIR}/empty_sdk ${TOP}/src)
+  target_compile_definitions(${target} PRIVATE
+    TEST_${port_upper} TEST_PAGE_SIZE=${page_size}u FLASH_SOURCE="../${port}/${source}")
+  list(APPEND FLASH_CACHE_TESTS COMMAND ${target})
+endmacro()
+
+add_flash_cache_test(espressif 65536 boards/board_flash.c)
+add_flash_cache_test(kinetis_k32l2 1024 board_flash.c)
+add_flash_cache_test(lpc55 512 boards.c)
+add_flash_cache_test(mimxrt10xx 4096 board_flash.c)
+
 add_custom_target(selftest
   DEPENDS tinyuf2 ch32v4x7_flash_test
   COMMAND $<TARGET_FILE:ch32v4x7_flash_test>
+  ${FLASH_CACHE_TESTS}
   COMMAND ${CMAKE_COMMAND} -E copy ${CMAKE_CURRENT_LIST_DIR}/boards/${BOARD}/knowngood.img.gz.gz knowngood.img.gz.gz
   COMMAND gzip -df knowngood.img.gz.gz
   COMMAND gzip -df knowngood.img.gz

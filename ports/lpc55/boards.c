@@ -144,19 +144,29 @@ void board_flash_flush(void)
 
 bool board_flash_write(uint32_t addr, void const* data, uint32_t len)
 {
-  uint32_t newAddr = addr & ~(FLASH_PAGE_SIZE - 1);
+  const uint8_t *src = (const uint8_t *)data;
 
-  if (newAddr != _flash_page_addr) {
-    board_flash_flush();
-    _flash_page_addr = newAddr;
-    // per word: a failed read leaves the cache holding the previous page's bytes
-    for (uint32_t offset = 0; offset < FLASH_PAGE_SIZE; offset += FLASH_WORD_SIZE) {
-      if (FLASH_Read(&_flash_config, newAddr + offset, _flash_cache + offset, FLASH_WORD_SIZE) != kStatus_Success) {
-        memset(_flash_cache + offset, 0xFF, FLASH_WORD_SIZE);
+  while (len > 0) {
+    const uint32_t newAddr     = addr & ~(FLASH_PAGE_SIZE - 1);
+    const uint32_t page_offset = addr - newAddr;
+    const uint32_t count       = TUF2_MIN(len, FLASH_PAGE_SIZE - page_offset);
+
+    if (newAddr != _flash_page_addr) {
+      board_flash_flush();
+      _flash_page_addr = newAddr;
+      // per word: a failed read leaves the cache holding the previous page's bytes
+      for (uint32_t offset = 0; offset < FLASH_PAGE_SIZE; offset += FLASH_WORD_SIZE) {
+        if (FLASH_Read(&_flash_config, newAddr + offset, _flash_cache + offset, FLASH_WORD_SIZE) != kStatus_Success) {
+          memset(_flash_cache + offset, 0xFF, FLASH_WORD_SIZE);
+        }
       }
     }
+    memcpy(_flash_cache + page_offset, src, count);
+
+    addr += count;
+    src += count;
+    len -= count;
   }
-  memcpy(_flash_cache + (addr & (FLASH_PAGE_SIZE - 1)), data, len);
 
   return true;
 }

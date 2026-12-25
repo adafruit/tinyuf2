@@ -426,7 +426,8 @@ class Selection(unittest.TestCase):
   def test_ghostfat_inputs(self):
     self.assertEqual(classify('ports/test_ghostfat/main.c'), ('ghostfat', 'select', [], True, False))
     self.assertEqual(classify('src/ghostfat.c')[:2] + classify('src/ghostfat.c')[3:4], ('core', 'core', True))
-    for path in ('src/msc.c', 'lib/tinyusb', 'ports/ch32v4x7/board_flash.c'):
+    for path in ('src/msc.c', 'lib/tinyusb', 'ports/ch32v4x7/board_flash.c', 'ports/espressif/boards/board_flash.c',
+                 'ports/kinetis_k32l2/board_flash.c', 'ports/lpc55/boards.c', 'ports/mimxrt10xx/board_flash.c'):
       self.assertTrue(classify(path)[3], path)
     self.assertFalse(classify('src/main.c')[3])
 
@@ -509,7 +510,7 @@ class CiSelection(unittest.TestCase):
                      {'full': False, 'ports': {'lpc55': ['lpcxpresso55s28']}, 'ghostfat': False})
 
   def test_port_wide_changes_select_every_board_of_the_port(self):
-    for path, ports in (('ports/mimxrt10xx/board_flash.c', ['mimxrt10xx']),
+    for path, ports in (('ports/mimxrt10xx/boards.c', ['mimxrt10xx']),
                         ('ports/lpc55/boards/no_such_board/board.h', ['lpc55']),   # a deleted board
                         ('lib/mcu/st/cmsis_device_f4/x.h', ['stm32f4']),
                         ('apps/blinky/src/blinky.c', cb.ports_using_app('blinky'))):
