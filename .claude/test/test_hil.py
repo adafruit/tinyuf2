@@ -5376,7 +5376,7 @@ class UpdateRun(BatteryRun):
 
   def test_a_version_named_after_the_bound_is_no_pass_and_each_read_gets_what_is_left(self):
     bat, rig = self.update_battery()
-    budgets, reads = [], [25, 25, 9]   # two stale reads, then the right version at 59 s
+    budgets, reads = [], [25, 3, 3, 3, 3, 3, 9]   # stale reads up to 41 s, then the right version
 
     def dfu(version, timeout=ht.USB_TIMEOUT):
       budgets.append(timeout)
@@ -5387,9 +5387,9 @@ class UpdateRun(BatteryRun):
     bat.dfu = dfu
     with self.assertRaisesRegex(ht.StepFail, f'did not name hil-update within {2 * ht.USB_TIMEOUT}s'):
       bat.await_version('hil-update')
-    self.assertEqual(len(budgets), 2)   # nothing left for a third attempt
     self.assertAlmostEqual(budgets[0], 2 * ht.USB_TIMEOUT, delta=0.01)
-    self.assertLess(budgets[1], 2 * ht.USB_TIMEOUT - 25)
+    self.assertEqual([round(a - b, 2) for a, b in zip(budgets, budgets[1:])],   # each read, then 0.2 s
+                     [25.2, 3.2, 3.2, 3.2, 3.2])   # and nothing left for the right one
     bat.dfu, reads[:] = dfu, [10, 31]   # the read that names it ends past the bound
     rig.clock[0] = 0.0
     with self.assertRaisesRegex(ht.StepFail, 'did not name'):
