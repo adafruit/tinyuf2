@@ -100,17 +100,17 @@ static uint8_t  _flash_cache[SECTOR_SIZE] __attribute__((aligned(4)));
 //--------------------------------------------------------------------+
 
 // Write TinyUF2 from SRAM to Flash: fcfb + bootloader (ivt, interrupt, text)
-static void write_tinyuf2_to_flash(void) {
+static bool write_tinyuf2_to_flash(void) {
   TUF2_LOG1("Writing TinyUF2 image to flash.\r\n");
 
 #ifdef USE_BLHOST
   // blhost load-image with ivt at address 0, no FCFB in RAM, manual write it using copies
   // Write FCFB
-  board_flash_write(FLASH_FCFB_ADDR, &flash_nor_config_copy, sizeof(flexspi_nor_config_t));
+  TUF2_ASSERT(board_flash_write(FLASH_FCFB_ADDR, &flash_nor_config_copy, sizeof(flexspi_nor_config_t)));
 
   // Write IVT (image vector table + boot data)
-  board_flash_write(FLASH_IVT_ADDR, &image_vector_table, sizeof(ivt));
-  board_flash_write(FLASH_IVT_ADDR + sizeof(ivt), &g_boot_data_copy, sizeof(BOOT_DATA_T));
+  TUF2_ASSERT(board_flash_write(FLASH_IVT_ADDR, &image_vector_table, sizeof(ivt)));
+  TUF2_ASSERT(board_flash_write(FLASH_IVT_ADDR + sizeof(ivt), &g_boot_data_copy, sizeof(BOOT_DATA_T)));
   // DCD is not used, skip writing it
 
   // Write Interrupts + Text
@@ -124,12 +124,14 @@ static void write_tinyuf2_to_flash(void) {
   const uint32_t flash_end = FLASH_BASE + BOARD_BOOT_LENGTH;
 
   while (flash_addr < flash_end) {
-    board_flash_write(flash_addr, image_data, FLASH_PAGE_SIZE);
+    TUF2_ASSERT(board_flash_write(flash_addr, image_data, FLASH_PAGE_SIZE));
     flash_addr += FLASH_PAGE_SIZE;
     image_data += FLASH_PAGE_SIZE;
   }
   board_flash_flush();
+  TUF2_ASSERT(board_flash_ok());
   TUF2_LOG1("TinyUF2 copied to flash.\r\n");
+  return true;
 }
 
 void board_flash_init(void) {
@@ -216,12 +218,20 @@ void board_flash_flush(void) {
   _flash_page_addr = FLASH_CACHE_INVALID_ADDR;
 }
 
+// A failed flush keeps its sector pending, so the next flush retries it
+bool board_flash_ok(void) {
+  return _flash_page_addr == FLASH_CACHE_INVALID_ADDR;
+}
+
 bool board_flash_write(uint32_t addr, const void *src, uint32_t len) {
   const uint32_t page_addr = addr & ~(SECTOR_SIZE - 1);
 
   if (page_addr != _flash_page_addr) {
     // Write out anything in cache before overwriting it.
     board_flash_flush();
+    if (!board_flash_ok()) {
+      return false;
+    }
 
     _flash_page_addr = page_addr;
 

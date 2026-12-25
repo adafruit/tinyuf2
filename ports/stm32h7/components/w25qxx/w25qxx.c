@@ -293,12 +293,18 @@ uint8_t W25Qx_Write(uint8_t* pData, uint32_t WriteAddr, uint32_t Size)
       {
         buffer[sector_offs + idx] = pData[idx];
       }
-      (void) W25Qx_WriteNoCheck(buffer, sector_pos * 4096, 4096);
+      if (W25Qx_OK != W25Qx_WriteNoCheck(buffer, sector_pos * 4096, 4096))
+      {
+        return W25Qx_ERROR;
+      }
     }
     else
     {
       // sector is already erased
-      (void) W25Qx_WriteNoCheck(pData, WriteAddr, sector_avl);
+      if (W25Qx_OK != W25Qx_WriteNoCheck(pData, WriteAddr, sector_avl))
+      {
+        return W25Qx_ERROR;
+      }
     }
 
     if (Size == sector_avl)

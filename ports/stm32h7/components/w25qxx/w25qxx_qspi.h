@@ -75,7 +75,7 @@ uint8_t   w25qxx_EraseBlock(uint32_t BlockAddress);
 uint8_t   w25qxx_EraseChip(void);
 uint8_t   w25qxx_PageProgram(uint8_t *pData, uint32_t WriteAddr, uint32_t Size);
 uint8_t   w25qxx_Read(uint8_t *pData, uint32_t ReadAddr, uint32_t Size);
-void      w25qxx_WriteNoCheck(uint8_t *pBuffer,uint32_t WriteAddr,uint32_t NumByteToWrite);
+uint8_t   w25qxx_WriteNoCheck(uint8_t *pBuffer,uint32_t WriteAddr,uint32_t NumByteToWrite);
 uint8_t     w25qxx_Write(uint8_t* pBuffer, uint32_t WriteAddr, uint16_t NumByteToWrite);
 
 #ifdef __cplusplus

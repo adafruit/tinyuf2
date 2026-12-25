@@ -219,14 +219,17 @@ uint32_t board_flash_size(void);
 // Read from flash
 void board_flash_read (uint32_t addr, void* buffer, uint32_t len);
 
-// Write to flash, len is uf2's payload size (often 256 bytes)
+// Write to flash, len is uf2's payload size (often 256 bytes).
+// Return false if the data is not accepted or did not reach flash, or if writing out previously accepted data failed:
+// the block does not count as written, the host gets a write error and the update is aborted until reset.
+// A block that is skipped on purpose, e.g. in the bootloader's own flash, returns true.
 bool board_flash_write(uint32_t addr, void const* data, uint32_t len);
 
 // Flush/Sync flash contents
 void board_flash_flush(void);
 
-// Optional: false after a flash error or an incomplete flush. Ports without
-// this hook retain the existing assumption that board_flash_flush succeeds.
+// Optional: false after a flash error or an incomplete flush. A port that caches writes must implement it,
+// without this hook board_flash_flush() is assumed to succeed.
 bool board_flash_ok(void) ATTR_WEAK;
 
 // Erase application

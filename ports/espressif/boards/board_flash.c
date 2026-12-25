@@ -75,11 +75,19 @@ void board_flash_flush(void) {
 
   // skip erase & write if content already matches
   if (!content_matches) {
-    esp_partition_erase_range(_part_ota0, _fl_addr, FLASH_CACHE_SIZE);
-    esp_partition_write(_part_ota0, _fl_addr, _fl_buf, FLASH_CACHE_SIZE);
+    if (esp_partition_erase_range(_part_ota0, _fl_addr, FLASH_CACHE_SIZE) != ESP_OK ||
+        esp_partition_write(_part_ota0, _fl_addr, _fl_buf, FLASH_CACHE_SIZE) != ESP_OK) {
+      TUF2_LOG1("Failed to write 0x%08lX", _fl_addr);
+      return;
+    }
   }
 
   _fl_addr = FLASH_CACHE_INVALID_ADDR;
+}
+
+// A failed flush keeps its block pending, so the next flush retries it
+bool board_flash_ok(void) {
+  return _fl_addr == FLASH_CACHE_INVALID_ADDR;
 }
 
 bool board_flash_write(uint32_t addr, void const* data, uint32_t len) {
@@ -87,6 +95,9 @@ bool board_flash_write(uint32_t addr, void const* data, uint32_t len) {
 
   if (new_addr != _fl_addr) {
     board_flash_flush();
+    if (!board_flash_ok()) {
+      return false;
+    }
 
     _fl_addr = new_addr;
     board_flash_read(new_addr, _fl_buf, FLASH_CACHE_SIZE);
