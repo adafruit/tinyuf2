@@ -109,45 +109,61 @@ static int fix_MXC_FLC_PageErase(uint32_t address) {
 #endif
 
 
-static void flash_erase_page(uint32_t page_addr) {
+static bool flash_erase_page(uint32_t page_addr) {
+  int err;
   MXC_ICC_Disable(ICC_ARGUMENT);
   MXC_CRITICAL(
 #if defined(MAX32650)
-    fix_MXC_FLC_PageErase(page_addr);
+    err = fix_MXC_FLC_PageErase(page_addr);
 #else
-    MXC_FLC_PageErase(page_addr);
+    err = MXC_FLC_PageErase(page_addr);
 #endif
   )
   MXC_ICC_Enable(ICC_ARGUMENT);
+  return err == E_NO_ERROR;
 }
 
-static void flash_prepare_page_buffer(uint32_t addr) {
+static bool flash_prepare_page_buffer(uint32_t addr) {
   //Get the base address for the page
   uint32_t page_addr = addr & MXC_FLASH_PAGE_MASK;
 
   if(page_buffer_addr == page_addr) {
     //Already buffered. Nothing to do
-    return;
+    return true;
   }
 
   //Flush the current page buffer if active
   board_flash_flush();
+  if(!board_flash_ok()) {
+    return false;
+  }
   board_flash_read(page_addr, page_buffer, BOARD_FLASH_PAGE_SIZE);
   page_buffer_addr = page_addr;
+  return true;
 }
 
 void board_flash_flush(void) {
   if(page_buffer_addr != INVALID_PAGE_ADDR) {
-    flash_erase_page(page_buffer_addr);
+    int err;
+    if(!flash_erase_page(page_buffer_addr)) {
+      return;
+    }
     MXC_ICC_Disable(ICC_ARGUMENT);
     MXC_CRITICAL(
-        MXC_FLC_Write(page_buffer_addr, BOARD_FLASH_PAGE_SIZE, page_buffer);
+        err = MXC_FLC_Write(page_buffer_addr, BOARD_FLASH_PAGE_SIZE, page_buffer);
     )
     MXC_ICC_Enable(ICC_ARGUMENT);
+    if(err != E_NO_ERROR) {
+      return;
+    }
     page_buffer_addr = INVALID_PAGE_ADDR;
   }
 }
 
+// A failed flush keeps its page pending, so the next flush retries it
+bool board_flash_ok(void) {
+  return page_buffer_addr == INVALID_PAGE_ADDR;
+}
 
 bool board_flash_write(uint32_t addr, void const* data, uint32_t len) {
   const uint8_t* data_ptr = (const uint8_t*) data;
@@ -160,7 +176,7 @@ bool board_flash_write(uint32_t addr, void const* data, uint32_t len) {
 
   while(len) {
     //Make sure the correct page is buffered
-    flash_prepare_page_buffer(addr);
+    TUF2_VERIFY(flash_prepare_page_buffer(addr));
 
     //How many bytes into the page are we working
     page_offset = addr - page_buffer_addr;
@@ -276,8 +292,11 @@ void board_self_update( const uint8_t * bootloader_bin, uint32_t bootloader_len)
   #endif
     //Use our existing functions for flashing the bootloader. Application flash
     //is still valid, so all functions are available.
-    board_flash_write(BOARD_FLASH_ADDR_ZERO, bootloader_bin, bootloader_len);
-    board_flash_flush();
+    //Keep writing until the flash matches: a failed write stops at its page.
+    while(memcmp((uint8_t*)BOARD_FLASH_ADDR_ZERO, bootloader_bin, bootloader_len) != 0) {
+      board_flash_write(BOARD_FLASH_ADDR_ZERO, bootloader_bin, bootloader_len);
+      board_flash_flush();
+    }
   }
 
   //Invalidate this application and reboot. Must be done from RAM

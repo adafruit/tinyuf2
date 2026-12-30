@@ -374,8 +374,7 @@ bool board_flash_write(uint32_t addr, void const * data, uint32_t len)
 #if defined (BOARD_SPI_FLASH_EN) && (BOARD_SPI_FLASH_EN == 1U)
   if (IS_SPI_ADDR(addr) && IS_SPI_ADDR(addr + len - 1))
   {
-    W25Qx_Write((uint8_t *) data, (addr - SPI_BASE_ADDR), len);
-    return true;
+    return W25Qx_Write((uint8_t *) data, (addr - SPI_BASE_ADDR), len) == W25Qx_OK;
   }
 #endif
 
@@ -390,13 +389,14 @@ bool board_flash_write(uint32_t addr, void const * data, uint32_t len)
       // erase 4k sector ahead of next page writes
       if (CSP_QSPI_EraseSector(addr, addr+IS25LP064A_SECTOR_SIZE) != qspi_OK) {
         TUF2_LOG1("Error erasing sector at address: %lx \r\n",addr);
+        return false;
       }
     }
     #endif
     if (qspi_Write((uint8_t *)data, (addr - QSPI_BASE_ADDR), len) != qspi_OK)
     {
       TUF2_LOG1("Error QSPI Flash write\r\n");
-      __asm("bkpt #9");
+      return false;
     }
     return true;
   }
@@ -422,19 +422,10 @@ bool board_flash_write(uint32_t addr, void const * data, uint32_t len)
   TUF2_LOG1("Refusing write at 0x%08lx\r\n", addr);
   return false;
 #else
-  // This is not a good idea for the h750 port because
+  // Invalid address, or internal flash. The latter is not a good idea for the h750 port because
   // - There is only one flash bank available
   // - There is only one sector available
   // - It will also need a config section in flash to store the boot address
-  if (IS_PFLASH_ADDR(addr) && IS_PFLASH_ADDR(addr + len - 1))
-  {
-    // TODO: Implement this
-    // SET_BOOT_ADDR(BOARD_PFLASH_APP_ADDR);
-    return false;
-  }
-
-  // Invalid address write
-  __asm("bkpt #4");
   return false;
 #endif // BOARD_PFLASH_APP_EN
 }

@@ -115,11 +115,21 @@ void board_flash_flush(void)
 
     /* Post-preparation work about flash Cache/Prefetch/Speculation. */
     FTFx_CACHE_ClearCachePrefetchSpeculation(&bf_cache_config, false);
+
+    if ( memcmp(bf_flash_cache, (void*) bf_flash_page_addr, FLASH_PAGE_SIZE) ) {
+      TU_LOG1("Failed to write flash at address = 0x%08lX\r\n", bf_flash_page_addr);
+      return;
+    }
   }
 
   bf_flash_page_addr = NO_CACHE;
 }
 
+// A failed flush keeps its page pending, so the next flush retries it
+bool board_flash_ok(void)
+{
+  return bf_flash_page_addr == NO_CACHE;
+}
 
 bool board_flash_write(uint32_t addr, void const* data, uint32_t len) {
   uint32_t newAddr = addr & ~(FLASH_PAGE_SIZE - 1);
@@ -127,6 +137,9 @@ bool board_flash_write(uint32_t addr, void const* data, uint32_t len) {
 
   if (newAddr != bf_flash_page_addr) {
     board_flash_flush();
+    if (!board_flash_ok()) {
+      return false;
+    }
     bf_flash_page_addr = newAddr;
     board_flash_read(newAddr, bf_flash_cache, FLASH_PAGE_SIZE);
     // result = FLASH_Read(&_flash_config, newAddr, _flash_cache, FLASH_PAGE_SIZE);

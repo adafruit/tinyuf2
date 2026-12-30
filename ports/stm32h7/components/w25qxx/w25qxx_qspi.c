@@ -287,7 +287,7 @@ uint8_t w25qxx_Read(uint8_t *pData, uint32_t ReadAddr, uint32_t Size)
 //WriteAddr:开始写入的地址(最大32bit)
 //NumByteToWrite:要写入的字节数(最大65535)
 //CHECK OK
-void w25qxx_WriteNoCheck(uint8_t *pBuffer,uint32_t WriteAddr,uint32_t NumByteToWrite)
+uint8_t w25qxx_WriteNoCheck(uint8_t *pBuffer,uint32_t WriteAddr,uint32_t NumByteToWrite)
 {
   uint16_t pageremain;
   pageremain = 256 - WriteAddr % 256; //单页剩余的字节数
@@ -297,7 +297,9 @@ void w25qxx_WriteNoCheck(uint8_t *pBuffer,uint32_t WriteAddr,uint32_t NumByteToW
   }
   while(1)
   {
-    w25qxx_PageProgram(pBuffer, WriteAddr, pageremain);
+    if (w25qxx_PageProgram(pBuffer, WriteAddr, pageremain) != qspi_OK) {
+      return qspi_ERROR;
+    }
     if (NumByteToWrite == pageremain)
     {
       break; //写入结束了
@@ -314,6 +316,7 @@ void w25qxx_WriteNoCheck(uint8_t *pBuffer,uint32_t WriteAddr,uint32_t NumByteToW
         pageremain = NumByteToWrite; //不够256个字节了
     }
   }
+  return qspi_OK;
 }
 
 //写SPI FLASH
@@ -353,11 +356,15 @@ uint8_t w25qxx_Write(uint8_t* pBuffer, uint32_t WriteAddr, uint16_t NumByteToWri
       {
         W25QXX_BUF[i + secoff] = pBuffer[i];
       }
-      w25qxx_WriteNoCheck(W25QXX_BUF, secpos * 4096, 4096); //写入整个扇区
+      if (w25qxx_WriteNoCheck(W25QXX_BUF, secpos * 4096, 4096) != qspi_OK) {
+        return qspi_ERROR;
+      } //写入整个扇区
     }
     else
     {
-      w25qxx_WriteNoCheck(pBuffer, WriteAddr, secremain); //写已经擦除了的,直接写入扇区剩余区间.
+      if (w25qxx_WriteNoCheck(pBuffer, WriteAddr, secremain) != qspi_OK) {
+        return qspi_ERROR;
+      } //写已经擦除了的,直接写入扇区剩余区间.
     }
     if (NumByteToWrite == secremain)
     {

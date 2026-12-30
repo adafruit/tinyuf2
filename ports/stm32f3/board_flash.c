@@ -106,8 +106,8 @@ static bool flash_erase_sector(uint32_t addr) {
   return true;
 }
 
-static void flash_write(uint32_t dst, const uint8_t* src, int len) {
-  flash_erase_sector(dst);
+static bool flash_write(uint32_t dst, const uint8_t* src, int len) {
+  TUF2_VERIFY(flash_erase_sector(dst));
 
   TUF2_LOG1("Write flash at address %08lX\r\n", dst);
   for (int i = 0; i < len; i += 4) {
@@ -120,14 +120,17 @@ static void flash_write(uint32_t dst, const uint8_t* src, int len) {
 
     if (FLASH_WaitForLastOperation(HAL_MAX_DELAY) != HAL_OK) {
       TUF2_LOG1("Waiting on last operation failed\r\n");
-      return;
+      break;
     }
   }
 
-  // verify contents
+  // verify contents: a block the host writes twice fails to program but is in flash
   if (memcmp((void*) dst, src, len) != 0) {
     TUF2_LOG1("Failed to write\r\n");
+    return false;
   }
+
+  return true;
 }
 
 //--------------------------------------------------------------------+
@@ -151,12 +154,20 @@ void board_flash_flush(void) {
 
 // TODO not working quite yet
 bool board_flash_write(uint32_t addr, void const* data, uint32_t len) {
+#ifndef TINYUF2_SELF_UPDATE
+  // Skip the bootloader's part of a combined UF2, so that its application still installs
+  if (addr >= FLASH_BASE_ADDR && addr <= BOARD_FLASH_APP_START - len) {
+    return true;
+  }
+  TUF2_ASSERT(addr >= BOARD_FLASH_APP_START && addr <= FLASH_BASE_ADDR + BOARD_FLASH_SIZE - len);
+#endif
+
   // TODO skip matching contents
   HAL_FLASH_Unlock();
-  flash_write(addr, data, len);
+  bool const ok = flash_write(addr, data, len);
   HAL_FLASH_Lock();
 
-  return true;
+  return ok;
 }
 
 void board_flash_erase_app(void) {

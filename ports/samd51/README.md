@@ -22,8 +22,10 @@ file:
 uf2conv.py -c -b 0x4000 -f 0x55114460 firmware.bin
 ```
 
-UF2 blocks must carry 256 bytes at a 256-byte aligned address, as uf2conv.py writes them. Other blocks are skipped yet
-counted as written (#629), so such a file "completes" with parts of the application missing.
+Blocks with the SAMD51 family ID must carry 256 bytes at a 256-byte aligned address in the application area, as
+uf2conv.py writes them. For any other address or size the bootloader fails the USB write and accepts no further SAMD51
+block until it is reset. A copy tool that does not sync may still report success: the error then appears at sync. Blocks
+of another family, or that are not valid UF2 blocks (such as a payload over 476 bytes), are ignored without an error.
 
 ## Entering the bootloader
 

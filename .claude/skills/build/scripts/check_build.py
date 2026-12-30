@@ -69,7 +69,10 @@ COMPILER = {'ch32v20x': 'riscv-none-elf-gcc', 'ch32v4x7': 'riscv-none-elf-gcc'}
 GHOSTFAT = 'test_ghostfat'
 GHOSTFAT_INPUTS = ('src/ghostfat.c', 'src/msc.c', 'src/favicon/', 'src/board_api.h', 'src/compile_date.h', 'src/uf2.h',
                    'lib/uf2', 'lib/tinyusb', 'ports/family_support.cmake', 'ports/test_ghostfat/',
-                   'ports/ch32v4x7/board_flash.c',
+                   'ports/ch32v4x7/board_flash.c', 'ports/espressif/boards/board_flash.c',
+                   'ports/kinetis_k32l2/board_flash.c', 'ports/lpc55/boards.c', 'ports/maxim/board_flash.c',
+                   'ports/mimxrt10xx/board_flash.c', 'ports/stm32f3/board_flash.c', 'ports/stm32f4/board_flash.c',
+                   'ports/stm32h5/board_flash.c', 'ports/stm32l4/board_flash.c',
                    '.github/workflows/build_ghostfat.yml')
 CORE = ('src/', 'lib/', 'ports/family_support.cmake', 'CMakeLists.txt', 'cmake/', 'tools/get_deps.py')
 CONTRACT_TESTS = ('.claude/test/test_build', '.claude/test/test_hil', '.claude/test/test_code_size')
