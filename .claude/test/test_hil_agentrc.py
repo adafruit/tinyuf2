@@ -244,6 +244,18 @@ class Bootstrap(unittest.TestCase):
     self.assertIn(f'no usable agentrc at {self.install}', err)
     self.assertIn('install agentrc', err)
 
+  def test_a_file_unreadable_as_the_identity_is_taken_is_an_import_error_with_the_remedy(self):
+    source = self.install / SOURCE
+    real = source.read_text()
+    for what, tail in (('its helper as it loads', "\nraise PermissionError(13, 'Permission denied')\n"),
+                       ('a closure file as it is hashed',
+                        "\ndef sha256(path):\n    raise PermissionError(13, 'Permission denied', str(path))\n")):
+      with self.subTest(what):
+        source.write_text(real + tail)
+        taken, _, err = self.identity(AGENTRC_DIR=str(self.install))
+        self.assertIsNone(taken)
+        self.assertRegex(err, r'Permission denied.*\(install agentrc')
+
   def test_scripts_cover_every_agentrc_file_tinyuf2_loads_or_runs(self):
     import hil_test as ht
     import hil_ci

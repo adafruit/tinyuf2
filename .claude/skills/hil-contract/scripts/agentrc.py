@@ -148,12 +148,12 @@ def identity():
     _api(root, remedy)
     try:
       hil_load = _hil_load(root)
+      helper = hil_load.load('agentrc_agentrc_source', root / SOURCE)
     except OSError as e:   # a staged tree or install without hil_load: refused like any unusable agentrc
       raise ImportError(f'no usable agentrc at {root}: {e} ({remedy})') from None
-    helper = hil_load.load('agentrc_agentrc_source', root / SOURCE)
     try:
       _LOADED = helper.frozen(source, root, SCRIPTS, commit), helper, remedy
-    except helper.SourceError as e:
+    except (helper.SourceError, OSError) as e:
       raise ImportError(f'{e} ({remedy})') from None
   return _LOADED[0]
 

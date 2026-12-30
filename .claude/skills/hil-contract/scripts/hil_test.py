@@ -1394,9 +1394,8 @@ def child_path(rel):
   """A helper child's path mid-run: an agentrc closure changed since the preflight fails the step, not the run."""
   try:
     return agentrc.path_of(rel)
-  except (ImportError, OSError) as e:   # OSError: a closure file unreadable or unlinked while drift hashes it
-    raise StepFail(f'{Path(rel).name} unavailable: the agentrc closure changed mid-run, rerun once the agentrc '
-                   f'checkout is stable: {e}')
+  except (ImportError, OSError) as e:
+    raise StepFail(f'{Path(rel).name} unavailable: {e}')
 
 
 def child_json(cmd, log, timeout, what):
@@ -1416,13 +1415,15 @@ class Esptool:
   def __init__(self, board, workdir, log):
     self.b, self.dir, self.log = board, workdir, log
 
-  def run(self, ops, after):
+  def run(self, ops, after, launching=lambda: None):
+    """`launching` is called once nothing but the child's start is left."""
     refuse_pending(self.b)
     spec = self.dir / f'esp-{time.monotonic_ns()}.json'
     spec.write_text(json.dumps(ops))
-    return child_json([esptool_runtime()['python'], '-B', child_path(ESP_SESSION), '--port',
-                       esp_port(self.b['probe']), '--chip', self.b['device'], '--baud', str(ESP_BAUD), '--after', after,
-                       spec], self.log, ESP_TIMEOUT, 'esptool session')
+    cmd = [esptool_runtime()['python'], '-B', child_path(ESP_SESSION), '--port', esp_port(self.b['probe']),
+           '--chip', self.b['device'], '--baud', str(ESP_BAUD), '--after', after, spec]
+    launching()
+    return child_json(cmd, self.log, ESP_TIMEOUT, 'esptool session')
 
 
 def preserved_ops(regions):
@@ -3227,10 +3228,9 @@ class EspBattery(Battery):
       return self.jtag(files)
     tty = esp_port(self.b['probe'])   # no tty fails here, untouched; any session may leave the chip in its ROM loader
     child_path(ESP_SESSION)   # so does a changed agentrc closure, before any session
-    self.touched = True
     if self.preserved is None:
       keep = self.b['regions']['preserved']
-      self.preserved = preserved_md5(keep, self.tool.run(preserved_ops(keep), 'no-reset')['results'])
+      self.preserved = preserved_md5(keep, self.tool.run(preserved_ops(keep), 'no-reset', self.touch)['results'])
     fl, ops = files['flash'], []
 
     def flash(run):   # under the build dir's lock, its inputs checked: flash_args from bytes that hash as recorded
@@ -3347,6 +3347,9 @@ class EspBattery(Battery):
     return {**({'buildLocksKept': self.kept} if self.kept else {}), 'flashStarted': self.flash_started,
             'snapshot': self.preserved and {'preserved': self.preserved,
                                             'preservedRegions': {n: list(r) for n, r in keep.items()}}}
+
+  def touch(self):
+    self.touched = True
 
   def usb_dfu(self, op):
     f = self.f

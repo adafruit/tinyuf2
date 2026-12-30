@@ -1163,14 +1163,15 @@ class EspFake(Tmp):
 def assert_closure_change_leaves_board_untouched(case):
   """No esptool session ran: install fails the step untouched, and cleanup restores nothing."""
   before, files = case.flash.read_bytes(), case.files()
-  with mock.patch.object(ht.agentrc, 'path_of', side_effect=ImportError('closure changed')):
-    bat = ht.EspBattery(case.board, case.facts, case.work)
-    with case.assertRaisesRegex(ht.StepFail, 'esptool_session.py unavailable: .*rerun .*closure changed'):
-      bat.install(files)
-    row = {'board': case.board['name'], 'firmware': {'version': 'v'}}
-    code = ht.clean_up(row, 1, bat, files)
-  case.assertEqual((bat.touched, code, row['cleanup']['state'], row['cleanup']['pass']), (False, 1, 'untouched', True))
-  case.assertEqual(case.flash.read_bytes(), before)
+  for err in (ImportError('closure changed'), PermissionError(13, 'Permission denied')):
+    with case.subTest(type(err).__name__), mock.patch.object(ht.agentrc, 'path_of', side_effect=err):
+      bat = ht.EspBattery(case.board, case.facts, case.work)
+      with case.assertRaisesRegex(ht.StepFail, f'^esptool_session.py unavailable: {re.escape(str(err))}$'):
+        bat.install(files)
+      row = {'board': case.board['name'], 'firmware': {'version': 'v'}}
+      code = ht.clean_up(row, 1, bat, files)
+      case.assertEqual((bat.touched, code, row['cleanup']['state'], row['cleanup']['pass']), (False, 1, 'untouched', True))
+      case.assertEqual(case.flash.read_bytes(), before)
 
 
 class EspFlash(EspFake):
@@ -1362,13 +1363,26 @@ class EspFlash(EspFake):
   def test_a_child_whose_agentrc_closure_changed_mid_run_fails_the_step(self):
     for err in (ImportError('closure changed'), PermissionError(13, 'Permission denied')):
       with self.subTest(type(err).__name__), mock.patch.object(ht.agentrc, 'path_of', side_effect=err):
-        with self.assertRaisesRegex(ht.StepFail, f'esptool_session.py unavailable: .*rerun .*{re.escape(str(err))}'):
+        with self.assertRaisesRegex(ht.StepFail, f'^esptool_session.py unavailable: {re.escape(str(err))}$'):
           ht.Esptool(self.board, self.work, self.work / 'hil.log').run([], 'no-reset')
-        with self.assertRaisesRegex(ht.StepFail, f'usb_dfu.py unavailable: .*rerun .*{re.escape(str(err))}'):
+        with self.assertRaisesRegex(ht.StepFail, f'^usb_dfu.py unavailable: {re.escape(str(err))}$'):
           ht.EspBattery(self.board, self.facts, self.work).usb_dfu('detach')
 
   def test_an_install_whose_agentrc_closure_changed_leaves_the_board_untouched(self):
     assert_closure_change_leaves_board_untouched(self)
+
+  def test_a_closure_changed_before_the_first_session_starts_leaves_the_board_untouched(self):
+    child, before = ht.agentrc.path_of(ht.ESP_SESSION), self.flash.read_bytes()
+    bat = ht.EspBattery(self.board, self.facts, self.work)
+    with mock.patch.object(ht.agentrc, 'path_of', side_effect=[child, ImportError('closure changed')]), \
+         self.assertRaisesRegex(ht.StepFail, 'closure changed'):
+      bat.install(self.files())
+    self.assertEqual((bat.touched, self.flash.read_bytes()), (False, before))
+    self.assertFalse((self.tmp / 'flash.img.sessions').exists())   # refused at the launch, so no session ran
+    with mock.patch.object(ht, 'child_json', side_effect=ht.StepFail('session failed')), \
+         self.assertRaisesRegex(ht.StepFail, 'session failed'):
+      bat.install(self.files())
+    self.assertTrue(bat.touched)
 
   def test_a_malformed_snapshot_is_refused_not_coerced(self):
     good = {'nvs': [0x9000, 0xe000]}, {'nvs': 'ab' * 16}
@@ -4525,7 +4539,7 @@ class ManualHold(Tmp):
            mock.patch.object(ht.agentrc, 'path_of', side_effect=err):
         code, res = self.install()
         self.assertEqual((code, res['exitCode'], res['pass']), (4, 4, False))
-        self.assertRegex(res['error'], f'usb_dfu.py unavailable: .*rerun .*{re.escape(str(err))}')
+        self.assertRegex(res['error'], f'usb_dfu.py unavailable: {re.escape(str(err))}')
     self.held()
 
   def test_a_restore_recovers_an_exit_4_whose_cleanup_passed_but_lock_did_not_end_cleanly(self):
