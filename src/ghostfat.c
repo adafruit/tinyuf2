@@ -501,6 +501,8 @@ int uf2_write_block (uint32_t block_no, uint8_t *data, WriteState *state) {
   if (bl->familyID == BOARD_UF2_FAMILY_ID) {
     // generic family ID
     if (state->aborted) return UF2_WRITE_FAILED;
+    // the file is complete and its reset pending: another file's blocks would write over it
+    if (state->numBlocks && state->numWritten >= state->numBlocks) return -1;
     if (!board_flash_write(bl->targetAddr, bl->data, bl->payloadSize)) {
       state->aborted = true;
       return UF2_WRITE_FAILED;
