@@ -111,8 +111,8 @@ if __name__ == '__main__':
 '''
 
 # `hil_test.py run` on the rig. It appends its argv and HIL_* environment to FAKE_ARGV, then either runs the real runner (from
-# FAKE_REAL_RUNNER over the checkout's staged agentrc, its lock in FAKE_LOCKS, admission and the probe steps stubbed; FAKE_BATTERY=die leaves the battery
-# to be killed, FAKE_CI_RACE starts a CI battery's marker just before the lock is taken) or prints a canned report:
+# FAKE_REAL_RUNNER over the checkout's staged agentrc, its lock in FAKE_LOCKS, admission and the probe steps stubbed; FAKE_BATTERY=die kills the battery
+# as it runs, FAKE_CI_RACE starts a CI battery's marker just before the lock is taken) or prints a canned report:
 # FAKE_BATTERY pass, fail (after a write), die (no report), ended (its cleanup failed, the board released, the log
 # append failed, after an earlier failure it found), noted (a pass whose legacy mark and restoration were not recorded) or
 # unpublished
@@ -121,7 +121,7 @@ if __name__ == '__main__':
 # Markdown view left beside the JSON, FAKE_READONLY leaves the run dir read-only and FAKE_UNLISTABLE its run root
 # unlistable.
 HIL_TEST = r'''
-import json, os, sys, time
+import json, os, signal, sys, time
 from pathlib import Path
 sys.dont_write_bytecode = True
 argv = sys.argv[1:]
@@ -152,8 +152,7 @@ if os.environ.get('FAKE_REAL_RUNNER'):
   def run(bat, files, version):
     bat.touched = True
     if mode == 'die':
-      Path(os.environ['FAKE_PID']).write_text(str(os.getpid()))
-      time.sleep(60)
+      os.kill(os.getpid(), signal.SIGKILL)
   ht.load_helper = load_helper
   ht.record_facts = lambda record, board, workdir: json.loads(os.environ['FAKE_FACTS'])
   ht.admit_record = lambda *a: ({}, {'version': 'v'})
@@ -267,8 +266,7 @@ class Project(unittest.TestCase):
     env = {k: v for k, v in os.environ.items() if not k.startswith(('HIL_', 'FAKE_', 'GIT_'))}
     env.update(PATH=f'{bindir}{os.pathsep}{os.environ["PATH"]}', GIT_CONFIG_GLOBAL=str(gitconfig), GIT_CONFIG_NOSYSTEM='1',
                FAKE_LOG=str(self.tmp / 'log.jsonl'), FAKE_HOME=str(self.home), FAKE_ARGV=str(self.tmp / 'argv.json'),
-               FAKE_PID=str(self.tmp / 'battery.pid'), FAKE_ADMITTED=str(self.tmp / 'admitted.jsonl'),
-               FAKE_AGENTRC=json.dumps(AGENTRC))
+               FAKE_ADMITTED=str(self.tmp / 'admitted.jsonl'), FAKE_AGENTRC=json.dumps(AGENTRC))
     mock.patch.dict(os.environ, env, clear=True).start()
     self.addCleanup(mock.patch.stopall)
     self.make_project()
@@ -313,10 +311,6 @@ class Project(unittest.TestCase):
     for launch in (self.tmp / 'attempts').glob('*/.attempt/launch.json'):
       with contextlib.suppress(OSError, ValueError, KeyError):
         os.killpg(json.loads(launch.read_text())['sid'], signal.SIGKILL)
-    pid = self.tmp / 'battery.pid'
-    if pid.exists():
-      with contextlib.suppress(OSError, ValueError):
-        os.kill(int(pid.read_text()), signal.SIGKILL)
 
   def ssh_calls(self):
     log = self.tmp / 'log.jsonl'
@@ -911,17 +905,7 @@ class RealRunner(Project):
 
   def test_a_battery_killed_mid_run_leaves_a_record_the_next_attempt_logs_and_reports(self):
     os.environ['FAKE_BATTERY'] = 'die'
-    pid = self.tmp / 'battery.pid'
-
-    def kill_the_battery():
-      end = time.monotonic() + 30
-      while not pid.exists() and time.monotonic() < end:
-        time.sleep(0.02)
-      os.kill(int(pid.read_text()), signal.SIGKILL)
-    killer = threading.Thread(target=kill_the_battery)
-    killer.start()
     code, out = self.run_()
-    killer.join()
     row, = out['boards']
     self.assertEqual((code, row['verdict']), (2, 'blocker'))
     self.assertIn('without a report', row['detail'])

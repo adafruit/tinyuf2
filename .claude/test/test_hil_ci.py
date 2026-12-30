@@ -8,7 +8,6 @@ import io
 import json
 import os
 import re
-import signal
 import shutil
 import subprocess
 import sys
@@ -1068,9 +1067,9 @@ LPC_FACTS = {'flashBase': 0, 'binBase': 0, 'appStart': 0x10000, 'flashSize': 0x9
              'boardId': 'LPC55S69-Xpresso-revA', 'family': 0x2abc77ec, 'vectors': 76, 'ram': 0x20000000,
              'dblTapDelayMs': 500, 'dblTapReg': 0x4002C05C, 'dblTapMagic': 0xF01669EF}
 # the real runner's main(), its lock taken through agentrc's helper in a test lock dir; only admission and the probe
-# steps are stand-ins, and HIL_BATTERY=die leaves the battery to be SIGKILLed mid-run
+# steps are stand-ins, and HIL_BATTERY=die SIGKILLs the battery mid-run
 REAL_RUNNER = """
-import importlib.util, json, os, sys, time
+import importlib.util, json, os, signal, sys
 spec = importlib.util.spec_from_file_location('hil_test', os.environ['HIL_RUNNER'])
 ht = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ht)
@@ -1095,8 +1094,7 @@ def load_helper():
 def run(bat, files, version):
   bat.touched = True
   if os.environ['HIL_BATTERY'] == 'die':
-    open(os.environ['HIL_PID'], 'w').write(str(os.getpid()))
-    time.sleep(60)
+    os.kill(os.getpid(), signal.SIGKILL)
 
 
 ht.load_helper = load_helper
@@ -1126,11 +1124,9 @@ class RealRunner(unittest.TestCase):
     runner.write_text(REAL_RUNNER)
     locks = self.tmp / 'locks'
     locks.mkdir()
-    self.pid_file = self.tmp / 'battery.pid'
     self.helper = ht.load_helper()
     self.helper.BOARD_LOCK_DIR = str(locks)
-    self.env = {'HIL_RUNNER': str(Path(ht.__file__).resolve()), 'HIL_LOCKS': str(locks), 'HIL_PID': str(self.pid_file),
-                'HIL_FACTS': json.dumps(LPC_FACTS)}
+    self.env = {'HIL_RUNNER': str(Path(ht.__file__).resolve()), 'HIL_LOCKS': str(locks), 'HIL_FACTS': json.dumps(LPC_FACTS)}
     mock.patch.object(hil_ci, 'HIL_TEST', runner).start()
     mock.patch.object(hil_ci, 'ROOT', self.tmp).start()
     mock.patch.object(hil_ci, 'hosted_record', self.admit).start()
@@ -1166,15 +1162,7 @@ class RealRunner(unittest.TestCase):
     self.helper.release_board_lock(self.helper.take_board_lock(LPC, 'next'))
 
   def test_a_battery_killed_mid_run_is_a_blocker_whose_record_the_next_run_logs_and_reports(self):
-    def kill_the_battery():
-      end = time.monotonic() + 30
-      while not self.pid_file.exists() and time.monotonic() < end:
-        time.sleep(0.02)
-      os.kill(int(self.pid_file.read_text()), signal.SIGKILL)
-    killer = threading.Thread(target=kill_the_battery)
-    killer.start()
     self.assertEqual(self.main('die', self.out, 0), 2)
-    killer.join()
     row = self.row(self.out)
     self.assertEqual(row['verdict'], 'blocker')
     self.assertIn('without a report', row['detail'])
