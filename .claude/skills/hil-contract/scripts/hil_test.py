@@ -1439,15 +1439,15 @@ def check_preserved(before, after, by):
     raise StepFail(f'a preserved region changed by the end of the {by}', {'before': before, 'after': after})
 
 
-def esp_verify(tool, board, segments, workdir, snapshot):
-  """After the flash: every segment read back byte for byte in one connection of the runner's, then one
-  reset. The preserved regions' MD5s must equal `snapshot`, taken before the install."""
+def esp_verify(tool, board, segments, workdir, snapshot, by='install'):
+  """After the flash, or the restore's copy: every segment read back byte for byte in one connection of the runner's,
+  then one reset. The preserved regions' MD5s must equal `snapshot`, taken before the install."""
   reads = [(off, path, workdir / f'readback-{off:x}.bin') for off, path in segments]
   keep = board['regions']['preserved']
   ops = [{'op': 'read', 'addr': off, 'size': path.stat().st_size, 'file': str(rb)} for off, path, rb in reads] + \
         preserved_ops(keep)
   after = preserved_md5(keep, tool.run(ops, 'hard-reset')['results'])
-  check_preserved(snapshot, after, 'install')
+  check_preserved(snapshot, after, by)
   for off, path, rb in reads:
     if rb.read_bytes() != path.read_bytes():
       raise StepFail(f'{path.name} does not read back as written', {'addr': hex(off)})
@@ -2237,9 +2237,10 @@ def copied(root, rels, row, dest):
   return out
 
 
-def check_blinky(path, span, facts):
+def check_blinky(path, span, facts, base=0):
   """The record's apps/blinky.uf2, which cleanup copies through TinyUF2: one family, numbered under one
-  numBlocks, every block inside `span` (the app region, in the UF2's own addresses)."""
+  numBlocks, every block inside `span` (the app region, in the UF2's own addresses, which start at `base` in flash).
+  Its bytes at their flash addresses, for the cleanup's read-back, are written beside it (verify_images)."""
   try:
     blocks = parse_uf2(Path(path).read_bytes())
   except (OSError, ValueError) as e:
@@ -2251,7 +2252,8 @@ def check_blinky(path, span, facts):
                     f'inside [{span[0]:#x}, {span[1]:#x})')
   if not blocks:
     raise Refused(f'{path}: no UF2 blocks')
-  return {'blinky': Path(path), 'blinkyBlocks': len(blocks)}
+  data = {base + bl['addr'] + i: b for bl in blocks for i, b in enumerate(bl['data'])}
+  return {'blinky': Path(path), 'blinkyBlocks': len(blocks), 'blinkyImages': verify_images(data, Path(path).parent)}
 
 
 def esp_record(record_path, root, board, facts):
@@ -2264,7 +2266,7 @@ def esp_record(record_path, root, board, facts):
   no_stub = esp.sdkconfig((root / 'sdkconfig').read_text()).get('CONFIG_ESPTOOLPY_NO_STUB') == 'y'
   return {'segments': segments, 'bin': root / 'tinyuf2.bin', 'noStub': no_stub,
           **esp_app_chunks(root / esp.APP_UF2, facts, board),
-          **check_blinky(root / esp.BLINKY_UF2, (0, board['app'][1] - board['app'][0]), facts)}
+          **check_blinky(root / esp.BLINKY_UF2, (0, board['app'][1] - board['app'][0]), facts, board['app'][0])}
 
 
 def sha256(p):
@@ -2591,6 +2593,13 @@ class Battery:
       flush['detail'] = 'device disappeared before flush'
     return {'blocks': blocks, **({'nonce': nonce.hex()} if nonce else {}), **({'flush': flush} if code else {})}
 
+  def wait_double_tap(self):
+    """The seconds waited: the bootloader writes DBL_TAP_MAGIC as it boots, and a probe connect that resets inside that
+    window would send the next boot to DFU, so the first connect after a copy waits it out."""
+    window = 2 * self.f['dblTapDelayMs'] / 1000 + 0.5
+    time.sleep(window)
+    return window
+
   def run(self, files, version):
     f = self.f
     nonce = os.urandom(16)
@@ -2603,10 +2612,7 @@ class Battery:
     self.step('copy', lambda: self.copy(app_uf2, blocks, nonce))
 
     def app_ran():
-      # the bootloader writes DBL_TAP_MAGIC as it boots: a probe connect that resets inside that window
-      # would send the next boot to DFU, so the first connect waits it out
-      window = 2 * f['dblTapDelayMs'] / 1000 + 0.5
-      time.sleep(window)
+      window = self.wait_double_tap()
       ev = dict(self.observe_app(app_bin), waitedS=window)
       stays_away(lambda: not usb_absent(f['vid'], f['pid'], self.b['uid']), QUIET_TIME,
                  'the DFU device came back while the app should run', ev)
@@ -2741,22 +2747,20 @@ class Battery:
       raise NotInterrupted('the reset session did not overlap the write: no mid-write interruption', ev)
     return ev
 
-  def verify_flash(self, images, settle=None):
+  def verify_flash(self, images, settle=None, end=('r', 'g')):
     """`images` ([(address, file)]) verified at their flash addresses in a session of the runner's, `settle` ms after
-    its connect, then a reset, which reboots TinyUF2 whatever the verify's flash access left in RAM."""
-    verify = ['h', *(f'verifybin {path},{addr:#x}' for addr, path in images), 'r', 'g']
+    its connect, then `end`: by default a reset, which reboots TinyUF2 whatever the verify's flash access left in RAM."""
+    verify = ['h', *(f'verifybin {path},{addr:#x}' for addr, path in images), *end]
     self.probe.run(([f'sleep {settle}'] if settle else []) + verify)
 
   def restore(self, files, version):
-    """Cleanup: the record's TinyUF2 installed again and its blinky copied through the drive; the board must
-    leave DFU and stay out of it."""
+    """Cleanup: the record's TinyUF2 installed again and its blinky copied through the drive; the board must leave DFU,
+    hold every byte of blinky in flash, and stay out of DFU. Whether blinky runs is not checked."""
     ev = self.install(files)
     with keeping(ev):
       ev['dfu'] = self.dfu_after_install(version)['usb']
       ev['copy'] = self.copy(files['blinky'], files['blinkyBlocks'])
-      if 'flush' in ev['copy']:
-        ev['copy']['flush']['detail'] += '; restored image not independently verified'
-      ev.update(self.after_copy())
+      ev.update(self.after_copy(files['blinkyImages']))
       stays_away(lambda: not usb_absent(self.f['vid'], self.f['pid'], self.b['uid']), QUIET_TIME,
                  'the DFU device came back after the blinky copy', ev)
     return {'pass': True, 'state': 'blinky copied', 'evidence': ev}
@@ -2791,20 +2795,30 @@ class Battery:
     path = self.dir / f'readback-{time.monotonic_ns()}.bin'
     return path, self.READ.format(path=path, addr=addr, n=len(want))
 
-  def read_back_install(self, ev, files, halt, end):
-    """What the install programmed read back (verify_images) in one session of the runner's, `halt`, the reads,
-    then `end`, and compared byte for byte."""
+  def reads_back(self, what, images, halt, end):
+    """`what`'s `images` (verify_images) read back in one session of the runner's, `halt`, the reads, then `end`, and
+    compared byte for byte."""
     reads = []
-    for addr, p in files['verify']:
+    for addr, p in images:
       want = Path(p).read_bytes()
       reads.append((want, *self.readback(addr, want)))
     self.probe.run([halt, *(op for _, _, op in reads), end])
     if not all(uploaded(path, want) for want, path, _ in reads):
-      raise StepFail('the HEX does not read back from its flash addresses', ev)
+      raise StepFail(f'{what} does not read back from its flash addresses')
+
+  def read_back_install(self, ev, files, halt, end):
+    """What the install programmed read back and compared."""
+    self.reads_back('the HEX', files['verify'], halt, end)
     return dict(ev, verified=True)
 
-  def after_copy(self):
-    return {}
+  def after_copy(self, images):
+    """The restored blinky's `images` compared with flash, in a session that leaves the board running."""
+    self.wait_double_tap()
+    self.read_back_app(images)
+    return {'blinkyReadBack': True}
+
+  def read_back_app(self, images):
+    self.verify_flash(images, end=('g',))
 
   def observe_app(self, app_bin):
     """The fixture running from the bootloader handoff: two halts in one session, the counter moving,
@@ -2870,6 +2884,9 @@ class StlinkBattery(Battery):
                            PROBE_TIMEOUT)
     with keeping(ev):
       return self.read_back_install(ev, files, '-halt', '-rst')
+
+  def read_back_app(self, images):
+    self.reads_back('the restored blinky', images, '-halt', '-run')
 
   def sysreset(self):
     """SYSRESETREQ without the CLI's read-back, which the reset would fail (bench: `-nv` writes and exits 0, the host
@@ -3023,6 +3040,9 @@ class OpenocdBattery(Battery):
     with keeping(ev):
       return self.read_back_install(ev, files, 'halt', 'reset run')
 
+  def read_back_app(self, images):
+    self.reads_back('the restored blinky', images, 'halt', 'resume')
+
   def judge_program(self, code, out, cmd, hexp):
     return judge_openocd_target(code, out, cmd, hexp, self.probe.failure)
 
@@ -3134,6 +3154,10 @@ class WchBattery(OpenocdBattery):
     self.cleared = self.write_dbl_tap(0)
     return super().read_back_install(ev, files, halt, end)
 
+  def read_back_app(self, images):
+    """Ends in a reset: the attach leaves the chip's HSE and USB PLL off until one."""
+    self.reads_back('the restored blinky', images, 'halt', 'reset run')
+
   def clear_dbl_tap(self):
     return self.cleared
 
@@ -3211,12 +3235,10 @@ class EspBattery(Battery):
     self.app_start, self.dfu_flash = 0, board['app'][1] - board['app'][0]
     self.dfu_claim = 'DFU observed'
 
-  def after_copy(self):
-    """The preserved regions checked again once blinky is copied, against the snapshot."""
-    keep = self.b['regions']['preserved']
-    after = self.tool.run(preserved_ops(keep), 'hard-reset')['results']
-    check_preserved(self.preserved, preserved_md5(keep, after), 'restore')
-    return {'preserved': 'unchanged since the snapshot before the install'}
+  def after_copy(self, images):
+    """blinky read back once it is copied, and the preserved regions checked again, against the snapshot."""
+    esp_verify(self.tool, self.b, images, self.dir, self.preserved, 'restore')
+    return {'blinkyReadBack': True, 'preserved': 'unchanged since the snapshot before the install'}
 
   def install(self, files):
     """The preserved regions' snapshot first, in a session of its own, which the report keeps however the run ends:

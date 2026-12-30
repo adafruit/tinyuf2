@@ -710,6 +710,7 @@ class Rt1060(Tmp):
           ht.verify_record(rec, self.board, self.facts, work)
       rec.write_text(json.dumps({'pass': True, 'input': now, 'agentrc': AGENTRC, 'boards': [row]}))
       self.assertEqual((files['blinky'], files['blinkyBlocks']), (work / 'record/_bin/apps/blinky.uf2', 2))
+      self.assertEqual([(a, p.read_bytes()) for a, p in files['blinkyImages']], [(0x6000C000, bytes(512))])
       good = blinky.read_bytes()
       for what, data in (('outside the app', ht.pack_uf2([(0x60000000, bytes(256))], self.facts['family'])),
                          ('another family', ht.pack_uf2([(0x6000C000, bytes(256))], 0x1234))):
@@ -1948,7 +1949,7 @@ class JtagRoute(EspFake):
   def test_a_restore_the_provider_rewrote_on_the_rom_loader_says_so_passed_or_failed(self):
     def restore():
       self.bat = ht.EspBattery(self.board, self.facts, self.work)
-      return self.bat.restore(dict(self.files(), blinky=None, blinkyBlocks=2), 'v1')
+      return self.bat.restore(dict(self.files(), blinky=None, blinkyBlocks=2, blinkyImages=[]), 'v1')
 
     def fails(what):
       def fail(*a, **k):
@@ -2343,8 +2344,12 @@ class EspRig:
     if cmd[0] == 'mcopy':
       blocks = ht.parse_uf2(Path(cmd[4]).read_bytes())
       self.copied.append(blocks)
+      img = bytearray(Path(os.environ['FAKE_ESP_FLASH']).read_bytes())
       for bl in blocks:
         self.app[bl['addr']] = bl['data']
+        at = self.bat.b['app'][0] + bl['addr']
+        img[at:at + len(bl['data'])] = bl['data']
+      Path(os.environ['FAKE_ESP_FLASH']).write_bytes(img)
       # src/msc.c: the copy completes, and TinyUF2 resets, once every block of one numBlocks is written
       if {bl['total'] for bl in blocks} == {len(blocks)} and {bl['no'] for bl in blocks} == set(range(len(blocks))):
         self.on = 'app'
@@ -2392,7 +2397,7 @@ class EspBatteryRun(EspFake):
       p.start()
       self.addCleanup(p.stop)
     files = {**self.files(), **ht.esp_app_chunks(self.tmp / 'b' / ht.esp.APP_UF2, self.facts, self.board),
-             **ht.check_blinky(self.tmp / 'b' / ht.esp.BLINKY_UF2, (0, 0x200000), self.facts)}
+             **ht.check_blinky(self.tmp / 'b' / ht.esp.BLINKY_UF2, (0, 0x200000), self.facts, self.board['app'][0])}
     return bat, rig, files
 
   def test_every_step_passes_with_a_fresh_nonce_per_copy(self):
@@ -2484,7 +2489,29 @@ class EspBatteryRun(EspFake):
     self.assertEqual([(b['addr'], b['data'][:1]) for b in rig.copied[-1]], [(0, b'\xb0'), (0x100, b'\xb1')])
     install, check = self.sessions()[-2:]
     self.assertEqual(install['ops'], ['read'] * 4 + ['md5'] * 3)
-    self.assertEqual((check['ops'], check['args'][-1]), (['md5'] * 3, 'hard-reset'))
+    self.assertEqual((check['ops'], check['args'][-1]), (['read'] + ['md5'] * 3, 'hard-reset'))
+    self.assertIs(out['evidence']['blinkyReadBack'], True)
+
+  def test_a_restored_blinky_that_is_incomplete_or_cannot_be_read_fails_the_restore(self):
+    bat, rig, files = self.battery()
+    bat.run(files, 'v1')
+
+    def lose(cmd):
+      img, at = bytearray(self.flash.read_bytes()), self.board['app'][0] + 0x100
+      img[at:at + 0x100] = b'\xff' * 0x100
+      self.flash.write_bytes(img)
+    for what, after, why in (('incomplete', lose, 'does not read back as written'),
+                             ('unreadable', lambda cmd: os.environ.update(FAKE_ESP_FAIL='no serial data received'),
+                              'no serial data received')):
+      def spawn(cmd, *a, **k):
+        out = rig.spawn(cmd, *a, **k)
+        if cmd[0] == 'mcopy':
+          after(cmd)
+        return out
+      with self.subTest(what), mock.patch.dict(os.environ), mock.patch.object(ht, 'spawn', spawn), \
+           self.assertRaisesRegex(ht.StepFail, why) as cm:
+        bat.restore(files, 'v1')
+      self.assertEqual((cm.exception.evidence['copy'], rig.on), ({'blocks': 2}, 'app'))   # though DFU left
 
   def test_a_preserved_region_changed_by_the_blinky_copy_fails_the_restore(self):
     bat, rig, files = self.battery()
@@ -2503,7 +2530,7 @@ class EspBatteryRun(EspFake):
     out = bat.restore(files, 'v1')
     self.assertEqual(out['evidence']['preserved'], 'unchanged since the snapshot before the install')
     self.assertEqual([x['ops'] for x in self.sessions()],
-                     [['md5'] * 3, ['read'] * 4 + ['md5'] * 3, ['md5'] * 3])
+                     [['md5'] * 3, ['read'] * 4 + ['md5'] * 3, ['read'] + ['md5'] * 3])
 
   def test_a_restore_fails_when_dfu_comes_back_after_blinky(self):
     bat, rig, files = self.battery()
@@ -4660,6 +4687,43 @@ JLINK_NO_PROBE = ('J-Link>halt\nJ-Link connection not established yet but requir
 F3_UNPROTECT = ('Active write protection detected.\nDevice will be unsecured now.\nFailed to unlock device.\n'
                 'Can not attach to CPU. Trying connect under reset.\n')
 
+def with_blinky(files, bat, tmp):
+  """`files` with a two-run blinky as admission hands it to restore: a UF2 whose second block leaves a gap."""
+  uf2, start = tmp / 'blinky.uf2', bat.f['appStart']
+  uf2.write_bytes(ht.pack_uf2([(start, b'\xb0' * 256), (start + 0x200, b'\xb1' * 256)], bat.f['family']))
+  return dict(files, **ht.check_blinky(uf2, bat.b['app'], bat.f))
+
+
+def assert_restore_reads_blinky_back(case, fake, halt, end, broken):
+  """A restore whose copy makes DFU leave passes only with blinky's every byte in the fake probe's flash, read in one
+  session from `halt` to `end`; `broken` is the fake's attribute that fails a command."""
+  bat, files = case.bat, with_blinky(case.files, case.bat, case.tmp)
+  images, real = files['blinkyImages'], ht.spawn
+
+  def restore(programmed, unreadable=None):
+    def spawn(cmd, *a, **k):
+      if cmd[0] != 'mcopy':
+        return real(cmd, *a, **k)
+      case.present[0] = False
+      fake.flash.update({addr: p.read_bytes() for addr, p in programmed})
+      setattr(fake, broken, unreadable)
+      return 0, ''
+    case.present[0] = True
+    for addr, _ in images:
+      fake.flash.pop(addr, None)
+    setattr(fake, broken, None)
+    with mock.patch.object(ht, 'spawn', spawn):
+      return bat.restore(files, 'v1')['evidence']
+  case.assertIs(restore(images)['blinkyReadBack'], True)
+  last = [c for c in fake.scripts[-1] if c not in ('init', 'shutdown')]
+  case.assertEqual((last[0], len(last), last[-1], case.present[0]), (halt, 4, end, False))
+  for what, args, why in (('incomplete', (images[:1],), 'the restored blinky does not read back'),
+                          ('unreadable', (images, lambda line: line == last[0]), 'failed')):
+    with case.subTest(what), case.assertRaisesRegex(ht.StepFail, why) as cm:
+      restore(*args)
+    case.assertEqual((case.present[0], cm.exception.evidence['copy']['blocks']), (False, 2))   # though DFU left
+
+
 def assert_a_failed_verify_keeps_the_operation(case, bat, files):
   """The install step of a battery whose first session after a good flash fails: the session's error, the flash's
   operation beside its evidence."""
@@ -4921,9 +4985,7 @@ class BatteryRun(Tmp):
 
   def test_a_restore_records_a_device_gone_at_its_flush_and_fails_on_any_other_flush_failure(self):
     bat, rig = self.battery()
-    blinky = self.tmp / 'blinky.uf2'
-    blinky.write_bytes(ht.pack_uf2([(bat.f['appStart'], bytes(256))], bat.f['family']))
-    files = dict(self.files, blinky=blinky, blinkyBlocks=1)
+    files = with_blinky(self.files, bat, self.tmp)
 
     def flushing(out):
       return mock.patch.object(ht, 'spawn',
@@ -4931,7 +4993,7 @@ class BatteryRun(Tmp):
     with flushing(flush_out(ht.FLUSH_GONE, 'open', 'ENOENT')):
       out = bat.restore(files, 'v1')
     self.assertEqual((out['state'], out['evidence']['copy']['flush']['detail']),
-                     ('blinky copied', 'device disappeared before flush; restored image not independently verified'))
+                     ('blinky copied', 'device disappeared before flush'))
     with flushing(flush_out(1, 'fsync', 'EIO')), self.assertRaisesRegex(ht.StepFail, 'flushing /dev/sdz failed') as cm:
       bat.restore(files, 'v1')   # a raising restore is a failed cleanup: clean_up keeps the hold
     self.assertEqual((cm.exception.evidence['flush']['errno'], rig.present), ('EIO', False))   # though DFU left
@@ -4940,14 +5002,25 @@ class BatteryRun(Tmp):
 
   def test_restore_reinstalls_the_record_and_leaves_dfu_after_blinky(self):
     bat, rig = self.battery()
-    blinky = self.tmp / 'blinky.uf2'
-    blinky.write_bytes(ht.pack_uf2([(bat.f['appStart'], bytes(256))], bat.f['family']))
-    copies = []
+    files, copies = with_blinky(self.files, bat, self.tmp), []
     with mock.patch.object(ht, 'spawn', lambda cmd, *a, **k: copies.append(cmd) or rig.spawn(cmd, *a, **k)):
-      out = bat.restore(dict(self.files, blinky=blinky, blinkyBlocks=1), 'v1')
-    self.assertEqual((out['state'], out['evidence']['copy']), ('blinky copied', {'blocks': 1}))
-    self.assertEqual(rig.scripts, [FLASHED(self.files['hex']), ['h', f'verifybin {self.tmp / "c.bin"},0x0', 'r', 'g']])
-    self.assertEqual(copies[1][4], blinky)   # after the target's cmake
+      out = bat.restore(files, 'v1')
+    self.assertEqual((out['state'], out['evidence']['copy'], out['evidence']['blinkyReadBack']),
+                     ('blinky copied', {'blocks': 2}, True))
+    start = bat.f['appStart']
+    images = [(start, b'\xb0' * 256), (start + 0x200, b'\xb1' * 256)]
+    self.assertEqual([(a, p.read_bytes()) for a, p in files['blinkyImages']], images)
+    read = ['h', *(f'verifybin {p},{a:#x}' for a, p in files['blinkyImages']), 'g']   # and the app runs on
+    self.assertEqual(rig.scripts, [FLASHED(self.files['hex']), ['h', f'verifybin {self.tmp / "c.bin"},0x0', 'r', 'g'], read])
+    self.assertEqual(copies[1][4], files['blinky'])   # after the target's cmake
+
+    def session(commands, judge=True):   # a mismatch or a probe that cannot read: either fails the session
+      if list(commands) == read:
+        raise ht.StepFail('Verify failed')
+      return rig.probe(commands, judge)
+    with mock.patch.object(bat.probe, 'run', session), self.assertRaisesRegex(ht.StepFail, 'Verify failed') as cm:
+      bat.restore(files, 'v1')
+    self.assertEqual((rig.present, cm.exception.evidence['copy']), (False, {'blocks': 2}))   # though DFU left
     rig.present, polls = True, []
     def blip(*a):   # DFU shows once, mid-way through the quiet period, then is gone again
       if rig.present:
@@ -4955,7 +5028,7 @@ class BatteryRun(Tmp):
       polls.append(1)
       return '1-2' if len(polls) == 3 else None
     with mock.patch.object(ht, 'usb_device', blip), self.assertRaisesRegex(ht.StepFail, 'came back after the blinky copy'):
-      bat.restore(dict(self.files, blinky=blinky, blinkyBlocks=1), 'v1')
+      bat.restore(files, 'v1')
 
   def test_the_target_transcript_is_judged_not_its_exit(self):
     bat, _ = self.battery()
@@ -6095,7 +6168,7 @@ class Main(Tmp):
     blinky = self.tmp / 'blinky.uf2'
     blinky.write_bytes(ht.pack_uf2([(0x10000, bytes(256))], LPC_FACTS['family']))
     files = {'bin': self.tmp / 'c.bin', 'hex': hexp, 'verify': [(0, self.tmp / 'c.bin')], 'blinky': blinky,
-             'blinkyBlocks': 1,
+             'blinkyBlocks': 1, 'blinkyImages': [(0x10000, blinky)],
              'flash': {'root': build, 'binding': {'target': 'tinyuf2-jlink'}, 'sha256': {'tinyuf2.hex': ht.sha256(hexp)}}}
     flashed, clock = [], [0.0]
 
@@ -6576,6 +6649,9 @@ class StlinkBatteryRun(Tmp):
     ev = self.bat.steps[-1]['evidence']
     self.assertTrue(ev['dfuCameUp'] and ev['magicConsumed'] and ev['appIntact'])
 
+  def test_a_restore_reads_blinky_back(self):
+    assert_restore_reads_blinky_back(self, self.cube, '-halt', '-run', 'break_op')
+
   def test_a_failed_verify_keeps_the_operation(self):
     assert_a_failed_verify_keeps_the_operation(self, self.bat, self.files)
 
@@ -6763,7 +6839,7 @@ class UsbAbsence(Tmp):
                        ('sysreset', ''), ('observe_app', {})):
       setattr(bat, name, lambda *a, stub=stub: stub)
     copy = ht.Battery.copy.__get__(bat)
-    return (('restore', lambda: bat.restore({'blinky': None, 'blinkyBlocks': 1}, 'v1'), 'came back after the blinky copy'),
+    return (('restore', lambda: bat.restore({'blinky': None, 'blinkyBlocks': 1, 'blinkyImages': []}, 'v1'), 'came back after the blinky copy'),
             ('control', lambda: bat.control(None), 'the reset without the magic entered DFU'),
             ('the DFU leaving its copy', lambda: copy(self.tmp / 'a.uf2', 1), 'the DFU device leaving not seen'))
 
@@ -7138,6 +7214,9 @@ class OpenocdBatteryRun(Tmp):
       p.start()
       self.addCleanup(p.stop)
 
+  def test_a_restore_reads_blinky_back(self):
+    assert_restore_reads_blinky_back(self, self.oocd, 'halt', 'resume', 'fail')
+
   def test_a_failed_verify_keeps_the_operation(self):
     assert_a_failed_verify_keeps_the_operation(self, self.bat, self.files)
 
@@ -7362,6 +7441,9 @@ class WchBatteryRun(Tmp):
               mock.patch.object(ht.time, 'monotonic', lambda: clock[0] + 1e-3)):
       p.start()
       self.addCleanup(p.stop)
+
+  def test_a_restore_reads_blinky_back(self):
+    assert_restore_reads_blinky_back(self, self.oocd, 'halt', 'reset run', 'fail')
 
   def test_a_failed_verify_keeps_the_operation(self):
     assert_a_failed_verify_keeps_the_operation(self, self.bat, self.files)
