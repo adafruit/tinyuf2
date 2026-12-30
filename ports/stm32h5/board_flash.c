@@ -35,11 +35,10 @@
 #define FLASH_BASE_ADDR         0x08000000UL
 
 // H503 is 1 bit per sector, the rest of the family H523/33/62/63 is 1 bit per 4 sectors
-// TinyUF2's sectors are write protected, so the mask must cover every board's LD_FLASH_BOOT_SIZE
 #ifdef STM32H503xx
-#define BOARD_FLASH_PROTECT_MASK  0x7u // protect 3 sector
+#define FLASH_PROTECT_UNIT        FLASH_SECTOR_SIZE
 #else
-#define BOARD_FLASH_PROTECT_MASK  0x1u // protect 1 group of sector 0-3
+#define FLASH_PROTECT_UNIT        (4 * FLASH_SECTOR_SIZE)
 #endif
 
 // H5 has uniform sector size of 8KB, max is 2MB
@@ -164,6 +163,10 @@ void board_flash_erase_app(void) {
 bool board_flash_protect_bootloader(bool protect) {
   bool ret = true;
 
+  // every unit that holds part of the bootloader, whose size depends on the board and the build type
+  uint32_t const boot_size = BOARD_FLASH_APP_START - FLASH_BASE_ADDR;
+  uint32_t const boot_mask = (1u << ((boot_size + FLASH_PROTECT_UNIT - 1) / FLASH_PROTECT_UNIT)) - 1;
+
   HAL_FLASH_OB_Unlock();
 
   // the HAL reads the WRP of the selected bank only
@@ -171,16 +174,16 @@ bool board_flash_protect_bootloader(bool protect) {
   HAL_FLASHEx_OBGetConfig(&ob_current);
 
   // HAL reports protected groups as set bits, the inverse of WRP1R_CUR
-  uint32_t const protected_mask = ob_current.WRPSector & BOARD_FLASH_PROTECT_MASK;
+  uint32_t const protected_mask = ob_current.WRPSector & boot_mask;
 
   TUF2_LOG1("Protection: current = 0x%lx, request = %u\r\n", protected_mask, protect);
 
   // request and current state mismatched (also partly protected) --> require ob program
-  if (protected_mask != (protect ? BOARD_FLASH_PROTECT_MASK : 0)) {
+  if (protected_mask != (protect ? boot_mask : 0)) {
     FLASH_OBProgramInitTypeDef ob_update = { 0 };
     ob_update.OptionType = OPTIONBYTE_WRP;
     ob_update.Banks = FLASH_BANK_1;
-    ob_update.WRPSector = BOARD_FLASH_PROTECT_MASK;
+    ob_update.WRPSector = boot_mask;
     ob_update.WRPState = protect ? OB_WRPSTATE_ENABLE : OB_WRPSTATE_DISABLE;
 
     if (HAL_FLASHEx_OBProgram(&ob_update) == HAL_OK) {
