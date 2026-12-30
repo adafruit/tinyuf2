@@ -28,6 +28,7 @@
 
 #ifndef BUILD_NO_TINYUSB
   #include "tusb.h"
+  #include "device/dcd.h"
 #endif
 
 //--------------------------------------------------------------------+
@@ -99,7 +100,7 @@ static void bod33_init(void) {
   SUPC->BOD33.bit.ENABLE = 1;
 }
 
-// 48MHz DFLL in USB clock recovery mode, locks to the host SOF so no crystal is needed
+// 48MHz DFLL, in open loop until tud_event_hook_cb() locks it to the host SOF, so no crystal is needed
 static void clock_init(void) {
   NVMCTRL->CTRLA.bit.AUTOWS = 1;
 
@@ -112,19 +113,21 @@ static void clock_init(void) {
 
   OSCCTRL->DFLLCTRLA.reg = 0;
 
-  OSCCTRL->DFLLMUL.reg = OSCCTRL_DFLLMUL_CSTEP(0x1) | OSCCTRL_DFLLMUL_FSTEP(0x1) | OSCCTRL_DFLLMUL_MUL(0xBB80);
+  OSCCTRL->DFLLMUL.reg = OSCCTRL_DFLLMUL_CSTEP(0x1) | OSCCTRL_DFLLMUL_FSTEP(0xA) | OSCCTRL_DFLLMUL_MUL(0xBB80);
   while (OSCCTRL->DFLLSYNC.bit.DFLLMUL) {}
 
   OSCCTRL->DFLLCTRLB.reg = 0;
   while (OSCCTRL->DFLLSYNC.bit.DFLLCTRLB) {}
 
+  // erratum 2.8.6: clear the DFLL status before and after enabling it
+  OSCCTRL->INTFLAG.reg          = OSCCTRL_INTFLAG_MASK;
   OSCCTRL->DFLLCTRLA.bit.ENABLE = true;
   while (OSCCTRL->DFLLSYNC.bit.ENABLE) {}
+  OSCCTRL->INTFLAG.reg = OSCCTRL_INTFLAG_MASK;
 
   OSCCTRL->DFLLVAL.reg = OSCCTRL->DFLLVAL.reg;
   while (OSCCTRL->DFLLSYNC.bit.DFLLVAL) {}
 
-  OSCCTRL->DFLLCTRLB.reg = OSCCTRL_DFLLCTRLB_WAITLOCK | OSCCTRL_DFLLCTRLB_CCDIS | OSCCTRL_DFLLCTRLB_USBCRM;
   while (!OSCCTRL->STATUS.bit.DFLLRDY) {}
 
   GCLK->GENCTRL[0].reg =
@@ -133,6 +136,30 @@ static void clock_init(void) {
 
   MCLK->CPUDIV.reg = MCLK_CPUDIV_DIV_DIV1;
 }
+
+#ifndef BUILD_NO_TINYUSB
+// Close the DFLL loop on the host SOF (DS60001507N 28.6.4.2) at the first bus reset: USB is enabled, which USBCRM
+// requires, and the host sends no SOF yet
+void tud_event_hook_cb(uint8_t rhport, uint32_t eventid, bool in_isr) {
+  static bool usb_recovery = false;
+
+  (void)rhport;
+  (void)in_isr;
+
+  if (eventid != DCD_EVENT_BUS_RESET || usb_recovery) {
+    return;
+  }
+
+  OSCCTRL->DFLLCTRLB.reg = OSCCTRL_DFLLCTRLB_CCDIS | OSCCTRL_DFLLCTRLB_USBCRM;
+  // a write is discarded while the previous one synchronizes (13.3.2): on a timeout the next bus reset tries again
+  for (uint32_t i = 0; i < 1000 && !usb_recovery; i++) {
+    usb_recovery = !OSCCTRL->DFLLSYNC.bit.DFLLCTRLB;
+  }
+  if (usb_recovery) {
+    OSCCTRL->DFLLCTRLB.reg = OSCCTRL_DFLLCTRLB_CCDIS | OSCCTRL_DFLLCTRLB_USBCRM | OSCCTRL_DFLLCTRLB_MODE;
+  }
+}
+#endif
 
 //--------------------------------------------------------------------+
 // Board API
