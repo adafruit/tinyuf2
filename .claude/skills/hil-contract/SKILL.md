@@ -214,9 +214,9 @@ hold of its own, and a restore that passes resolves the failures the board's cle
   session also keeps the blocker. Run this as a command of its own, since a shell line
   carrying the plain name would match itself; none is left when it prints nothing:
 
-  `pgrep -ax JLinkExe; pgrep -ax openocd; pgrep -ax mcopy; pgrep -ax esptool; pgrep -af '[S]TM32_Programmer_CLI'; pgrep -af '[h]il_test\.py'; pgrep -af '[e]sptool_session\.py'; pgrep -af '[u]sb_dfu\.py'`
+  `pgrep -ax JLinkExe; pgrep -ax openocd; pgrep -ax mcopy; pgrep -ax esptool; pgrep -af '[S]TM32_Programmer_CLI'; pgrep -af '[h]il_test\.py'; pgrep -af '[e]sptool_session\.py'; pgrep -af '[u]sb_dfu\.py'; pgrep -af '[-]port[0-9]+/disable'`
 
-  The `hil_test.py` check also covers the runner's `fat-read`, `flush` and `uf2-write` subcommands. While a process is left, or this cannot be established, the blocker stays.
+  The `hil_test.py` check also covers the runner's `fat-read`, `flush` and `uf2-write` subcommands, and the last pattern a `usbPower` cycle's children. While a process is left, or this cannot be established, the blocker stays.
 
 Exit 4, a failed cleanup:
 
@@ -228,10 +228,15 @@ Exit 4, a failed cleanup:
   `hil_lock.py status` shows it, and the next run on the board, of any project, reports it (Results) without being
   refused by it alone. A CI battery's failed cleanup also leaves its marker, a firmware-only run's settled one excepted
   (Execution, CI).
-- `cleanup.survivors` lists children that outlived SIGKILL (a J-Link, mtools or FAT read stuck on the device), each by
-  pid and start time, and what the board's USJ pending records list not proven ended (cleanup pending), with its receipt. A recovery `restore`
-  refuses no survivor by itself: its busy check sees one on the probe, and the host-wide check above the rest. A
-  session's receipt is reread on every check, never remembered.
+- `cleanup.survivors` lists children that outlived SIGKILL (a J-Link, mtools or FAT read stuck on the device, or a
+  write of a hub port's `disable`), each by pid and start time, and what the board's USJ pending records list not proven
+  ended (cleanup pending), with its receipt. A recovery `restore` refuses no survivor by itself but a hub port's write
+  child (next item): its busy check sees one on the probe, and the host-wide check above the rest. A session's receipt
+  is reread on every check, never remembered.
+- While DFU is awaited, a `usbPower` board's hub port found disabled is powered on, whoever disabled it: a cycle whose
+  write child outlived SIGKILL may have left it so (commissioning.md, Roster entry). While a process of any run whose
+  arguments name the port's `disable` is alive, the port is neither powered on nor cycled: the wait fails naming the
+  pid, and the board stays a blocker until that process is gone.
 - Cleanup pending: the runner never signals an openocd-esp32 server (a killed one can leave the chip in its Breakpoint boot loop), so a pending receipt is the lead's to resolve, never the recovery dispatch's. The dispatch reports the receipt and stops. To stop a manual `install` or `restore`, signal the `hil_test.py` process alone, SIGTERM or SIGINT, which unwinds once what it started is listed and keeps the hold; never a process group of its children: openocd and the security read's supervisor run in their own sessions. The lead runs `python3 <agentrc>/skills/hil/scripts/hil_openocd_esp.py end --receipt <receipt> [--timeout S]`; what it ends, refuses or leaves open is `hil` Flashers'. Never SIGTERM or SIGKILL the server. Exit 0 (`ended` or `alreadyEnded`) leaves the receipt closed with cleanup `done`, which discharges it from `survivors`, the keeper and the pending record; then the recovery `restore` below runs, with the route's `--route`, and resolves the logged failure, or, after a manual `install`, `restore --under-hold` and `hil_lock.py release` (Reservation, Manual sessions). Any exit but 0 leaves the receipt and the failure open, and the board a blocker. A receipt whose init failed or that `end` cannot prove, one closed without the reviewed end, one whose process is gone without closing it, a session whose receipt the provider could not write (listed by its record, with no path in `survivors`, in place of its path), a receipt path listed by a runner killed before it was written (`unreadable` for good), an unrecheckable state dir, an `unreceipted` entry and an unreadable record need a separately reviewed recovery, the lead's or the human's to decide; none is defined here. Use `clear-pending` rather than the provider's command, which proves no hold. Removing a record never marks a cleanup-log failure restored. The record, its entries' states and the `pending` and `clear-pending` commands: recovery.md, Cleanup pending, for the lead before ending a receipt or clearing a record.
 - An open failure may stand for a stuck J-Link or mtools process; tinyusb's reflash does not make
   the board safe, so report the board until a restore resolves it.

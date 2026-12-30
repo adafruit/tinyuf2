@@ -542,10 +542,13 @@ class PortPowerCase(Tmp):
     self.port = self.sys / '5-3' / '5-3:1.0' / '5-3-port3'
     self.port.mkdir(parents=True)
     (self.port / 'disable').write_text('0\n')
-    self.clock, self.writes, self.fail = [0.0], [], {}
+    self.clock, self.writes, self.fail, self.reads = [0.0], [], {}, 0
     real_path = ht.Path
 
     def spawn(cmd, log, timeout, cwd=None, **k):
+      if cmd[0] == 'cat':
+        self.reads += 1
+        return self.fail.pop('read', None) or (0, cmd[1].read_text())
       self.assertEqual((cmd[:3], timeout), (['sh', '-c', ht.PortPower.SET], ht.PortPower.TIMEOUT))
       value = cmd[-1]
       self.writes.append((self.clock[0], value))
@@ -621,6 +624,58 @@ class PortPowerCase(Tmp):
           self.poll_at(202, 'default')
         self.assertEqual([v for _, v in self.writes], ['1'] if survivors else ['1', '0'])
         self.assertIn(restored, (self.tmp / 'hil.log').read_text().splitlines()[-1])
+
+  def test_a_port_an_earlier_run_left_off_is_powered_on_once_unattached_for_two_seconds(self):
+    (self.port / 'disable').write_text('1\n')
+    for t in (0, 1.9):
+      self.poll_at(t, 'not attached')
+    self.assertEqual((self.writes, self.reads), ([], 0))
+    self.poll_at(2.0, 'not attached')
+    self.assertEqual((self.writes, self.disable(), self.power.cycles), ([(2.0, '0')], '0', []))
+    self.assertIn('5-3-port3 was off; power-on restored', (self.tmp / 'hil.log').read_text())
+    self.poll_at(2.2, 'default')   # it enumerates: the stuck time starts over
+    self.poll_at(4.1, 'default')
+    self.assertEqual(len(self.writes), 1)
+
+  def test_a_powered_port_with_nothing_attached_is_read_once_per_wait_and_never_written(self):
+    for t in range(0, 20, 2):
+      self.poll_at(t, 'not attached')
+    self.assertEqual((self.writes, self.reads), ([], 1))
+    self.power.start()
+    self.poll_at(20, 'not attached')
+    self.poll_at(22, 'not attached')
+    self.assertEqual((self.writes, self.reads), ([], 2))
+
+  def test_a_failed_read_or_power_on_fails_the_wait(self):
+    (self.port / 'disable').write_text('1\n')
+    for fail, why in (('read', 'cannot read .*disable: No such device'), (1, 'could not power on')):
+      with self.subTest(why):
+        self.fail[fail] = (1, 'No such device')
+        self.power.start()
+        self.poll_at(0, 'not attached')
+        with self.assertRaisesRegex(ht.StepFail, why):
+          self.poll_at(2, 'not attached')
+
+  def test_no_write_while_another_runs_write_child_lives(self):
+    disable = self.port / 'disable'
+    for state in ('not attached', 'default'):
+      with self.subTest(state):
+        disable.write_text('1\n')
+        self.writes.clear()
+        self.power = ht.PortPower({'hub': 'PA40004', 'port': 3}, self.tmp / 'hil.log')
+        # untracked, as a dead runner's child is: its argv is all this process can know it by
+        p = subprocess.Popen(['sh', '-c', 'read x', 'sh', str(disable), '1'], stdin=subprocess.PIPE)
+        self.addCleanup(p.stdin.close)
+        self.addCleanup(end_child, p.pid)
+        self.poll_at(100, state)
+        with self.assertRaisesRegex(ht.StepFail, f'process {p.pid} may still write its disable'):
+          self.poll_at(102, state)
+        self.assertEqual((self.writes, self.reads, self.disable()), ([], 0, '1'))
+        p.kill()
+        p.wait()
+        self.poll_at(104, state)
+        self.assertEqual(([v for _, v in self.writes][-1], self.disable()), ('0', '0'))
+        self.reads = 0
 
   def test_no_config_does_nothing_and_a_failed_restore_or_a_missing_hub_fails(self):
     ht.PortPower(None, None).poll()
