@@ -40,8 +40,7 @@
 //--------------------------------------------------------------------+
 
 #define USB_VID           0x303A
-// TODO before upstreaming: request an own PID, 0x1001 is only a placeholder
-#define USB_PID           0x1001
+#define USB_PID           0x847B
 #define USB_MANUFACTURER  "Waveshare"
 #define USB_PRODUCT       "ESP32-S3-RS485-CAN"
 
