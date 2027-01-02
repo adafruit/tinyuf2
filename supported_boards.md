@@ -126,6 +126,7 @@
 | waveshare_esp32_s3_eth_8di_8ro | Waveshare Electronics ESP32-S3-ETH-8DI-8RO | 0x303A:0x83A3 | https://www.waveshare.com/esp32-s3-eth-8di-8ro.htm |
 | waveshare_esp32_s3_matrix | Waveshare Electronics ESP32-S3-Matrix | 0x303A:0x826F | https://www.waveshare.com/wiki/ESP32-S3-Matrix |
 | waveshare_esp32_s3_pico | Waveshare Electronics ESP32-S3-Pico | 0x303A:0x81A2 | http://www.waveshare.com/wiki/ESP32-S2-Pico |
+| waveshare_esp32_s3_rs485_can | Waveshare ESP32-S3-RS485-CAN | 0x303A:0x1001 | https://docs.waveshare.com/ESP32-S3-RS485-CAN |
 | waveshare_esp32_s3_tiny | Waveshare Electronics ESP32-S3-Tiny | 0x303A:0x81F8 | https://www.waveshare.com/wiki/ESP32-S3-Tiny |
 | waveshare_esp32_s3_tiny_n8r8 | Waveshare Electronics ESP32-S3-Tiny-N8R8 | 0x303A:0x837A | https://docs.waveshare.com/ESP32-S3-Tiny?variant=ESP32-S3-Tiny-N8R8 |
 | waveshare_esp32_s3_touch_lcd_169 | Waveshare Electronics ESP32-S3-Touch-LCD-1.69 | 0x303A:0x8220 | https://www.waveshare.com/product/esp32-s3-touch-lcd-1.69.htm |
