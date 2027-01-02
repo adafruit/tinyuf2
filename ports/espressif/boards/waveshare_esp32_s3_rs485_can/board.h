@@ -46,7 +46,7 @@
 #define USB_PRODUCT       "ESP32-S3-RS485-CAN"
 
 #define UF2_PRODUCT_NAME  USB_MANUFACTURER " " USB_PRODUCT
-#define UF2_BOARD_ID      "ESP32S3-RS485-CAN"
+#define UF2_BOARD_ID      "ESP32S3-RS485_CAN-v0"
 #define UF2_VOLUME_LABEL  "WSCANBOOT"
 #define UF2_INDEX_URL     "https://docs.waveshare.com/ESP32-S3-RS485-CAN"
 
